@@ -25,3 +25,13 @@
 - Each answer was a sensible `is_prime` module. Its text differs between runs, and the cause is not MTP: Claude ran the same `--spec 1` command (no MTP, `--adapt-every 0 --pcie-frac 0`, `STRATA_KQ256=0`) three times, and the first token came out 71093, 71093 and then 2. The q4_lite path is not deterministic at near-tied logits. `STRATA_KQ256=1` (Q4_K downs through `kq256_rows`, opt-in) also changes the output at token 110 compared with `=0`.
 - `--dump-logits` writes nothing on the q4_lite speculative path: the rows are written only in the canonical loop.
 - Next is M4, the server config on port 8092, then decode at short context and at about 100K tokens.
+
+## 2026-12-04 M4 — server (Claude)
+
+- The q4_lite guard no longer refuses `--serve`. The serve loop runs the M1 verifier, the M2 prefill and the M3 drafter unchanged. The run config is `strata-qwen4-35b-ud-q3_k_xl.json`, which is local only and git-ignored because it holds the API key. `docs/QWEN4_35B.md` shows it without the key.
+- Measured on the RTX 4060 Laptop on port 8092 through `/v1/chat/completions` (temperature 1.0, top_p 0.95, 512 max tokens, reasoning off), with the engine's own `strata serve: prompt ...` lines:
+  - At `--max-context 32768` with FP16 KV (1,275 VRAM expert slots), short prompts decoded at 56–64 tok/s.
+  - At `--max-context 131072` with `--kv int8` (718 slots), short prompts decoded at 52.7 and 54.8 tok/s.
+  - On a 97,451-token prompt (PolyStrata source files plus the question), prompt reading took 100.6 s (969 tok/s). Decode measured 57.9 tok/s and drafts were accepted 64% of the time. A repeat request reused 97,446 tokens, read the rest in 78 ms and decoded at 57.4 tok/s.
+- FP16 KV at 131,072 tokens stops with `no VRAM is left for the expert cache` (0 slots).
+- Left: decode is about 55–65 tok/s, still short of the 70 tok/s goal. The first-token nondeterminism from M3 remains.

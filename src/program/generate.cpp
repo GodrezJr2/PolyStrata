@@ -2984,11 +2984,11 @@ int main(int argc, char** argv) {
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
 #if defined(STRATA_GEOMETRY_Q4_LITE)
-    if (o.native_preset.empty() || o.prefill_chunk < 0 || o.serve || o.batch != 0 ||
+    if (o.native_preset.empty() || o.prefill_chunk < 0 || o.batch != 0 ||
         o.spec < 0 || o.spec > 4 || (o.spec == 1 && !o.mtp.empty()) || !o.layer_split.empty() || o.gpu_stages ||
         o.keep_canonical || o.peer_device >= 0) {
-        std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU CLI generation "
-                             "(--spec 0..4, with at least 2 rows for --mtp; omit --serve and --batch)\n");
+        std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU generation "
+                             "(--spec 0..4, with at least 2 rows for --mtp; omit --batch)\n");
         return 2;
     }
     // The native path needs the verifier even for single-token decode. Wider windows need proposals.

@@ -67,3 +67,25 @@ the cache while keeping the expert arena resident in RAM.
 
 The geometry and fused row order follow [Strata PR #7774](https://github.com/Niko1221/Strata/pull/7774)
 and [llama.cpp PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626).
+
+## Serving through the OpenAI-compatible server
+
+Since phase 2 M4, the q4_lite build accepts `--serve`, so `serve/server.py --engine strata` can run Qwen4-35B-A3B.
+This run config was used on the RTX 4060 Laptop (8 GB). Paths are examples; set your own `api_key`:
+
+```json
+{
+ "exe": "D:/PolyStrata-qwen4/build-qwen4/cuda/strata.exe",
+ "args": ["--native", "<shard 1>.gguf", "--pack", "<pack>", "--max-context", "131072",
+          "--expert-profile", "<pack>/profile.bin", "--expert-cache", "auto", "--pool-workers", "12",
+          "--spec", "3", "--prefill", "2048", "--mtp", "<mtp runtime from tools/mtp_qwen4_rt.py>",
+          "--mtp-draft-vocab", "data/draft_vocab_en.bin", "--mtp-q4", "head",
+          "--adapt-every", "8", "--adapt-swaps", "128", "--kv", "int8"],
+ "env": {"STRATA_ARENA_PIN_GIB": "8"},
+ "tokenizer": "<pack>/tokenizer", "model_name": "qwen4-35b-a3b-ud-q3_k_xl",
+ "lib_dirs": ["D:/PolyStrata/.venv/Lib/site-packages/nvidia/cu13/bin/x86_64"], "port": 8092, "api_key": "<key>"
+}
+```
+
+At 131,072 tokens of context, FP16 KV leaves no VRAM for the expert cache, and the engine stops with
+`no VRAM is left for the expert cache`. Use `--kv int8`.

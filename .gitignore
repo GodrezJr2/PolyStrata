@@ -74,3 +74,4 @@ build-vision-cuda12.bat
 
 # local Windows HIP packaging output
 dist-hip/
+strata-qwen4-35b-ud-q3_k_xl.json
