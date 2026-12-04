@@ -8,6 +8,7 @@
 //
 // `gguf_geometry_test --real SHARD1`: the geometry a real model's metadata shard declares, and the verdict.
 #include "gguf_fixture.hpp"
+#include "strata/core/qwen4_layout.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -152,10 +153,55 @@ int real_model(const std::string& shard) {
         return 1;
     }
 }
+
+int qwen4_header(const std::string& header) {
+    const strata::GgufFile model(header);
+    ModelGeometry g;
+    const std::string err = strata::read_geometry(model, g);
+    check(err.empty(), "Qwen4 header parses" + (err.empty() ? "" : ": " + err));
+    if (!err.empty()) return 1;
+    check(same_shape(g, strata::core::kQwen4LiteGeometry) && g.n_ff_shexp == 512,
+          "the trunk is the 35B shape (30 GDN, 10 QSA)");
+    check(g.n_layers == 40 && g.n_mtp_layers == 1, "GGUF block 40 is the MTP tail");
+    const bool lite = strata::core::kCompiledGeometry.n_embd == 2048;
+    const std::string guard = strata::check_engine_architecture(model);
+    check(lite ? guard.empty() : has(guard, "block_count = 40, the kernels are compiled for 48"),
+          "the engine guard selects the configured shape");
+
+    TempDir d;
+    const auto path = d.path / "fused.gguf";
+    fixture::write(path, {}, {
+        {"blk.0.attn_qkv_gate.weight", {2048, 12288}, 8},
+        {"blk.0.ssm_beta_alpha.weight", {2048, 64}, 8},
+        {"blk.0.hc_attn_down_inject.weight", {8192, 260}, 8},
+        {"blk.0.hc_ffn_down_inject.weight", {8192, 260}, 8},
+        {"blk.40.nextn.eh_proj.weight", {32, 1}, 8},
+    });
+    const strata::GgufFile fused(path.string());
+    const auto views = strata::core::qwen4_trunk_tensors(fused, g);
+    const std::vector<std::string> names = {"attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha", "hc_attn_down",
+                                            "hc_attn_inject", "hc_ffn_down", "hc_ffn_inject"};
+    const std::vector<uint64_t> rows = {8192, 4096, 32, 32, 256, 4, 256, 4};
+    check(views.size() == names.size(), "four fused tensors become eight views, with MTP excluded");
+    if (views.size() != names.size()) return 1;
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto& view = views[i];
+        const auto& source = fused.tensors()[i / 2];
+        const uint64_t stride = source.shape[0] / 32 * 34;
+        const uint64_t offset = i % 2 ? stride * rows[i - 1] : 0;
+        check(view.name == "blk.0." + names[i] + ".weight" &&
+                  view.shape == std::vector<uint64_t>{source.shape[0], rows[i]} &&
+                  view.type == source.type && view.offset == source.offset + offset &&
+                  fused.tensor_data(view) == fused.tensor_data(source) + offset,
+              names[i] + " keeps whole source rows without conversion");
+    }
+    return g_fail ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
+    if (argc == 3 && std::string(argv[1]) == "--qwen4") return qwen4_header(argv[2]);
     std::printf("gguf_geometry_test\n");
     TempDir d;
     const std::string p = "qwen4exp.";

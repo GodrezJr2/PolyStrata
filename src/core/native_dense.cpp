@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/qwen4_layout.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -44,6 +45,7 @@ bool in_range(const std::string& name) {
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
+    if constexpr (kCompiledGeometry.n_embd != 2560) return false;
     // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
     // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
     // STRATA_GFX12_DEFAULTS=0, off elsewhere
@@ -159,6 +161,16 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
 };
+
+const std::vector<TensorInfo>& dense_directory(const GgufFile& gguf, std::vector<TensorInfo>& views) {
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    views = qwen4_trunk_tensors(gguf, kCompiledGeometry);
+    return views;
+#else
+    (void) views;
+    return gguf.tensors();
+#endif
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -166,7 +178,8 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
+            std::vector<TensorInfo> views;
+            for (const auto& tensor : dense_directory(gguf, views))
                 if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
@@ -191,7 +204,8 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         uint64_t total = 0;
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors()) {
+            std::vector<TensorInfo> views;
+            for (const auto& tensor : dense_directory(gguf, views)) {
                 if (!eligible(tensor, include_ple_key)) continue;
                 if (tensor.name.rfind("blk.", 0) == 0) {
                     const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
@@ -327,7 +341,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
-            for (const auto& tensor : gguf.tensors()) {
+            std::vector<TensorInfo> views;
+            const auto& directory = dense_directory(gguf, views);
+            for (const auto& tensor : directory) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
@@ -382,7 +398,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
             }
             if (hc_q8_env())
-                for (const auto& tensor : gguf.tensors()) {
+                for (const auto& tensor : directory) {
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     static const bool q8_inject = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();

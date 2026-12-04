@@ -56,6 +56,16 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
+set(STRATA_GEOMETRY "flash_next" CACHE STRING "Qwen engine shape (flash_next or q4_lite)")
+set_property(CACHE STRATA_GEOMETRY PROPERTY STRINGS flash_next q4_lite)
+if(STRATA_GEOMETRY STREQUAL "q4_lite")
+  if(STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_GEOMETRY=q4_lite is available for CUDA and CPU-only tests")
+  endif()
+  add_compile_definitions(STRATA_GEOMETRY_Q4_LITE=1)
+elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
+  message(FATAL_ERROR "Unknown STRATA_GEOMETRY: ${STRATA_GEOMETRY}")
+endif()
 # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
 # cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
 # and CUDA::cudart / CUDA::cublas become aliases of HIP's targets, so every CUDA target below stays as it is.  This is

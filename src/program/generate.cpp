@@ -2983,6 +2983,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    if (o.native_preset.empty() || o.prefill_chunk != 0 || o.serve || o.batch != 0 ||
+        (o.spec != 0 && o.spec != 2) || !o.mtp.empty() || !o.layer_split.empty() || o.gpu_stages ||
+        o.keep_canonical || o.peer_device >= 0) {
+        std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU CLI generation "
+                             "(--prefill 0 --spec 2; omit --serve, --batch and --mtp)\n");
+        return 2;
+    }
+    o.spec = 2;  // The native verifier uses a two-row allocation and consumes one token at a time.
+    o.suffix_draft = o.lookup_chain = 0;
+#endif
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -3013,6 +3024,12 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), why.c_str());
                     return 2;
                 }
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+                if (const auto error = strata::check_engine_architecture(meta); !error.empty()) {
+                    std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), error.c_str());
+                    return 2;
+                }
+#endif
             }
             // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
             // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
@@ -3229,7 +3246,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        const auto& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -3256,6 +3273,12 @@ int main(int argc, char** argv) {
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    if (!native_pack) {
+        std::fprintf(stderr, "strata generate: q4_lite needs a native pack from tools/iq_pack.py\n");
+        return 2;
+    }
+#endif
     // STRATA_MMQ_DIRECT: the room each sized expert slot keeps after its blob (0 unless it is on: the slot costs and
     // the arena are then today's, byte for byte)
     const int64_t slot_guard = native_pack ? (int64_t) strata::prefill::Prefill::slot_guard_bytes() : 0;
@@ -3385,7 +3408,7 @@ int main(int argc, char** argv) {
                      : std::getenv("STRATA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (STRATA_NO_IQ256 set)");
     // the compiled shape; a native model's file replaces it below with its own metadata (read_geometry), which a
     // pruned variant (GSQ-RCO Coder, fewer than 512 experts) differs from
-    strata::core::ModelGeometry g;
+    strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     int64_t K = g.n_expert_used;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
@@ -3500,12 +3523,14 @@ int main(int argc, char** argv) {
     }
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
+#if !defined(STRATA_GEOMETRY_Q4_LITE)
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "strata generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
             return 2;
         }
+#endif
         const auto embed_t0 = std::chrono::steady_clock::now();
         if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
                                g.n_vocab, err)) {
@@ -3908,6 +3933,30 @@ int main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        try {
+            const strata::GgufFile meta(o.native_shards.front());
+            const auto values = [&](const char* key) {
+                std::vector<uint64_t> result;
+                const auto* v = meta.get(key);
+                if (v && v->type == strata::MetaType::ARRAY)
+                    for (const auto& x : v->items) {
+                        if (!x.is_num() || x.type == strata::MetaType::BOOL || x.type == strata::MetaType::F32 ||
+                            x.type == strata::MetaType::F64)
+                            throw std::runtime_error(std::string(key) + " must contain integers");
+                        result.push_back(x.u);
+                    }
+                return result;
+            };
+            if (!strata::kernels::ple_consts_from_arrays(values("qwen4exp.ple.layer_multipliers"),
+                    values("qwen4exp.ple.head_vocab_sizes"), values("qwen4exp.ple.head_offsets"),
+                    ple_table.rows(), ss.ple.consts, err))
+                throw std::runtime_error(err);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata generate: Qwen4 PLE metadata: %s\n", e.what());
+            return 1;
+        }
+#endif
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -15257,7 +15306,12 @@ int main(int argc, char** argv) {
     // round emits (accepted drafts + 1) tokens.  `commit` keeps the state of the tokens that were emitted.
     const bool ended = o.stop_eos && !produced.empty() &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) produced.back()) != o.eos_ids.end();
-    if (spec_pos > 0 && (int64_t) produced.size() < o.max_new && !ended) {
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    const bool have_verify_input = spec_pos >= 0 && native_pack;
+#else
+    const bool have_verify_input = spec_pos > 0;
+#endif
+    if (have_verify_input && (int64_t) produced.size() < o.max_new && !ended) {
         auto read_ids = [](const std::string& path, std::vector<int64_t>& ids) {
             std::ifstream in(path);
             std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -15313,6 +15367,27 @@ int main(int argc, char** argv) {
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        // Read the prompt through the same one-token verifier path as decode. Leave its last token to
+        // the generation loop, which samples the first new token from it.
+        const auto prompt_start = Clock::now();
+        for (; spec_pos + 1 < n_prompt; ++spec_pos) {
+            const int32_t input = (int32_t) o.tokens[(size_t) spec_pos];
+            int32_t unused;
+            if (!ver.run(1, &input, spec_pos, &drive_pool_multi, &drive, &unused, err) ||
+                drive.d.failed || !ver.commit(1, err)) {
+                std::fprintf(stderr, "strata generate: Qwen4 prompt at position %lld: %s\n",
+                             (long long) spec_pos, drive.d.failed ? drive.d.fail : err.c_str());
+                return 1;
+            }
+        }
+        if (!ver.wait_commit(err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        prefill_ms += std::chrono::duration<double, std::milli>(Clock::now() - prompt_start).count();
+        tok = o.tokens[(size_t) spec_pos];
+#endif
         const int64_t pcie0 = drive.d.pcie_experts;
         // CS-T: the file tier since the decode began (the prompt path's copies are before this)
         const int64_t files0 = src.file_reads(), ram0 = src.ram_reads();

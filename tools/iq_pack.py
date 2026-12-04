@@ -167,9 +167,58 @@ class Model:
                     raise ValueError(f"{p.name}: duplicate tensor {t.name}")
                 self.where[t.name] = (g, t, mm, p)
 
+        meta = self.files[0].metadata
+        if meta.get("general.architecture") == "qwen4exp" and meta.get("qwen4exp.embedding_length") == 2048:
+            self.where = qwen4_trunk_views(meta, self.where)
+
     def bytes(self, name) -> np.ndarray:
         g, t, mm, _ = self.where[name]
         return tensor_bytes(mm, g, t)
+
+
+def qwen4_trunk_views(meta, tensors):
+    """Map llama.cpp's fused projections to pairs of complete GGUF rows in the same shard."""
+    prefix = "qwen4exp."
+    blocks = meta[prefix + "block_count"]
+    tail = meta.get(prefix + "nextn_predict_layers", 0)
+    if type(tail) is not int or not 0 <= tail < blocks or blocks - tail != 40:
+        raise ValueError("Qwen4-35B-A3B needs a 40-block trunk")
+    trunk = blocks - tail
+    n = meta[prefix + "embedding_length"]
+    inner = meta[prefix + "ssm.inner_size"]
+    groups = meta[prefix + "ssm.group_count"]
+    state = meta[prefix + "ssm.state_size"]
+    rank = meta[prefix + "ssm.time_step_rank"]
+    hc = meta[prefix + "hyper_connection.count"]
+    low_rank = meta[prefix + "hyper_connection.low_rank"]
+    splits = {
+        "attn_qkv_gate.weight": (n, "attn_qkv", 2 * state * groups + inner, "attn_gate", inner),
+        "ssm_beta_alpha.weight": (n, "ssm_beta", rank, "ssm_alpha", rank),
+        "hc_attn_down_inject.weight": (n * hc, "hc_attn_down", low_rank, "hc_attn_inject", hc),
+        "hc_ffn_down_inject.weight": (n * hc, "hc_ffn_down", low_rank, "hc_ffn_inject", hc),
+    }
+    result = {}
+    for name, (gguf, tensor, mmap, path) in tensors.items():
+        if name.startswith("blk."):
+            _, layer, suffix = name.split(".", 2)
+            if int(layer) >= trunk:
+                continue
+            if suffix in splits:
+                cols, first, first_rows, second, second_rows = splits[suffix]
+                rows = first_rows + second_rows
+                size = tensor.expected_bytes()
+                if tensor.shape != [cols, rows] or size is None or size % rows:
+                    raise ValueError(f"{path.name}: invalid fused projection {name} {tensor.shape}")
+                for part, start, count in ((first, 0, first_rows), (second, first_rows, second_rows)):
+                    alias = f"blk.{layer}.{part}.weight"
+                    if alias in tensors:
+                        raise ValueError(f"{path.name}: both {name} and {alias} are present")
+                    view = G.TensorInfo(alias, [cols, count], tensor.type_id, tensor.type_name,
+                                        tensor.offset + start * (size // rows))
+                    result[alias] = gguf, view, mmap, path
+                continue
+        result[name] = gguf, tensor, mmap, path
+    return result
 
 
 def check_split(files) -> None:
@@ -529,6 +578,8 @@ def main() -> int:
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
     model = Model(src)
+    if a.base and g.metadata.get("general.architecture") == "qwen4exp" and g.metadata.get("qwen4exp.embedding_length") == 2048:
+        ap.error("Qwen4-35B-A3B needs a standalone pack; omit --base")
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes

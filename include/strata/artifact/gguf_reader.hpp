@@ -695,6 +695,17 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
+    const int64_t block_count = g.n_layers;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        const int64_t n_mtp = (int64_t) v->u;
+        if (n_mtp < 0 || n_mtp >= block_count)
+            return p + "nextn_predict_layers must be between zero and block_count - 1";
+        g.n_mtp_layers = n_mtp;
+        g.n_layers = block_count - n_mtp;
+    }
+
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
@@ -706,6 +717,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "expert_shared_feed_forward_length = " + std::to_string(ff_shexp) +
                " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
                ": the shared expert is read with the routed experts' width";
+    g.n_ff_shexp = ff_shexp;
     if (const MetaValue* v = f.get(p + "attention.layer_norm_rms_epsilon")) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
@@ -729,10 +741,24 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
+    if (g.n_embd == core::kQwen4LiteGeometry.n_embd && g.n_layers == core::kQwen4LiteGeometry.n_layers) {
+        if (const MetaValue* v = f.get(p + "attention.recurrent_layers")) {
+            if (v->type != MetaType::ARRAY || v->items.size() != v->count ||
+                (v->count != (uint64_t) block_count && v->count != (uint64_t) g.n_layers))
+                return p + "attention.recurrent_layers must list the trunk layers or all blocks";
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                if (v->items[(size_t) l].type != MetaType::BOOL ||
+                    (v->items[(size_t) l].u != 0) == core::is_qsa_layer(g, l))
+                    return p + "attention.recurrent_layers disagrees with full_attention_interval at layer " +
+                           std::to_string(l);
+        }
+    }
+
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        if (v->type != MetaType::ARRAY || (v->count != (uint64_t) g.n_layers && v->count != (uint64_t) block_count) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
