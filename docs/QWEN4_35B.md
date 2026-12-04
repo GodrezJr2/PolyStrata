@@ -14,18 +14,38 @@ cmake --build build-q4-lite --target strata --config Release
 ```
 
 Keep both GGUF shards in the same directory. In PowerShell, set `$shard` to
-the path of shard 1 and use the Python environment from setup.
+the path of shard 1 and use the Python environment from setup. Prepend the CUDA
+DLL directory to `PATH`. With setup's CUDA 13 Python packages, that directory is
+`.venv\Lib\site-packages\nvidia\cu13\bin\x86_64` under the setup installation.
 
 ```powershell
 python tools/iq_pack.py --gguf "$shard" --out pack/qwen4-35b --compat-bf16
 python tools/make_profile.py --no-base --n-layer 40 --n-expert 256 --out pack/qwen4-35b/profile.bin
-$tokens = python -c "import sys; sys.path.insert(0, 'tools'); from strata_tokenizer import Tokenizer; t=Tokenizer.from_dir('pack/qwen4-35b/tokenizer'); print(','.join(map(str,t.encode('Write is_prime in Python'))))"
-.\build-q4-lite\strata.exe generate --native "$shard" --pack pack/qwen4-35b --tokens "$tokens" --max-new 32 --max-context 512 --expert-profile pack/qwen4-35b/profile.bin --expert-cache auto --mmap-experts
+@'
+import sys
+from pathlib import Path
+
+sys.path[:0] = ["tools", "serve"]
+from frontend import ChatTemplate
+from strata_tokenizer import Tokenizer
+
+directory = Path("pack/qwen4-35b/tokenizer")
+template = ChatTemplate(directory / "chat_template.jinja")
+prompt = template.render([{"role": "user", "content": "Write is_prime in Python"}], enable_thinking=False)
+tokens = Tokenizer.from_dir(directory).encode(prompt, parse_special=True)
+Path("pack/qwen4-35b/tokens.txt").write_text(",".join(map(str, tokens)), encoding="ascii")
+'@ | python -
+.\build-q4-lite\strata.exe --native "$shard" --pack pack/qwen4-35b --tokens-file pack/qwen4-35b/tokens.txt --max-new 384 --max-context 1024 --expert-profile pack/qwen4-35b/profile.bin --expert-cache auto --stop-eos
 ```
+
+Use `--mmap-experts` when available system RAM is too small for the resident
+expert arena. The arena used 15.03 GiB of RAM on the tested UD-Q3_K_XL model.
 
 The CLI prints generated token IDs. Decode them with
 `Tokenizer.from_dir("pack/qwen4-35b/tokenizer").decode(ids)` to read the text.
 The native pack keeps expert and attention weights in their original shards.
+Q4_K expert downs use the existing prompt dequantizer and are enabled for the
+512-wide FFN in the `q4_lite` CUDA build.
 `--compat-bf16` builds the BF16 projections that the existing engine reads from
 the pack. The engine locates the separate PLE table by tensor name and reads its
 hash parameters from shard 1. Block 40 is the MTP tail. The CLI path uses the 40

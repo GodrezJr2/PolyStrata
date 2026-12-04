@@ -17,6 +17,19 @@ GitHub CLI configuration read failed with `Access is denied`. The public PR and 
 - The GPU-free test passed on the supplied metadata dump, the extracted first-shard header, and the committed fixture. It checks the trunk, the shape guard, and the fused tensor row offsets. The four existing GGUF tests passed on the default build. The 170 GPU machine-code sections in the six modified CUDA translation units match the default build from 3e164216 byte for byte.
 - The Windows reader returned "refused: cannot open" for the in-progress shard while the downloader held the write handle. The header-only copy avoids that lock and contains no model weights.
 
-Next: after both shard SHA checks say OK, pack and run the short prompt in [docs/QWEN4_35B.md](docs/QWEN4_35B.md). Measure load time, peak VRAM, and decode tokens/s. The existing log had no completed SHA checks at the end of this session.
+## Q4_K expert downs and smoke test
 
-The local commit and its exported patch are under build-qwen4/. The original branch reference needs a session that can write the linked worktree's Git index.
+- The two SHA-verified Unsloth UD-Q3_K_XL shards use IQ3_S or IQ4_XS gate/up and Q4_K down. The grouped CUDA down dispatch now takes Q4_K for `q4_lite`. Its prompt FP16 dequantizer already covered Q4_K. The q4_lite Release sm_89 build ran on the RTX 4060 Laptop GPU. The rebuilt Flash-Next CUDA object has the same 324 machine-code sections, byte for byte by symbol.
+- The 55-token brief input encodes chat markers as ordinary text. All five runs gave the same correct `is_prime` function, then started another user turn. The packed template with special tokens enabled gives a 28-token prompt. The 384-token cap let the model finish at its EOS after 344 tokens. Both generated functions passed all integers from -20 through 10,000.
+- On the 8,188 MiB RTX 4060 Laptop GPU, one timed 128-token run per setting gave the results below. Load is process start to `session is up`. Peak is total device VRAM sampled by `nvidia-smi -lms 100`. The first of 128 output tokens includes processing the last prompt token.
+
+| Setting | Load | Peak VRAM | Prompt ms/token | Prompt tok/s | Decode ms/token | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `--mmap-experts`, automatic workers | 7.86 s | 6,877 MiB | 103.97 | 9.62 | 68.01 | 14.70 |
+| Resident RAM, automatic workers | 8.97 s | 6,870 MiB | 32.17 | 31.09 | 27.69 | 36.11 |
+| Resident RAM, `--pool-workers 12` | 8.80 s | 6,870 MiB | 29.43 | 33.98 | 27.12 | 36.87 |
+
+- The run with the 28-token prompt and EOS stopping used resident RAM and automatic workers. Load was 8.47 s and peak VRAM was 6,877 MiB. Prefill was 29.17 ms/token (34.28 tok/s) and decode was 27.35 ms/token (36.57 tok/s).
+- `unknown argument: --threads`. The native CLI uses `--pool-workers`, with the host also taking work. The mmap run reported reading 194.5 MB per decode round. Resident RAM loaded 15.03 GiB, and the fastest run still took 27.12 ms per output token.
+- Next: validate multi-token verifier state commits with forced proposals, then wire the separate Qwen4 MTP GGUF into the drafter and measure acceptance, memory and decode on 512-token answers. Enable single-GPU server mode and batched prefill after verifier and state parity. At 70 tok/s, the total draft and verify budget is 14.29 ms per emitted token.
+- The linked worktree returned `fatal: Unable to create 'D:/PolyStrata/.git/worktrees/PolyStrata-qwen4/index.lock': Permission denied`. The smoke commit is in the local branch under `build-qwen4/task2-git`, based on `7974a001`. The exported bundle is `build-qwen4/qwen4-expert-down.bundle`. Run logs are `build-qwen4/task2-*.report`.
