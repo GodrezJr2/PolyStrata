@@ -13,3 +13,15 @@
 - On the same Windows RTX 4060 Laptop, UD-Q3_K_XL resident experts, 12 workers and FP16 KV, prefill including cache refill measured 927.15 tok/s on 2,052 prompt tokens and 955.76 tok/s on 16,386. Peak device VRAM was 7,100 and 7,101 MiB. A 19-token batched prefix plus 8 single-token prompt rows produced a 512-token answer. Both generated `is_prime` functions passed all 10,021 integers from -20 through 10,000. The model exited 0. The Python log wrapper hit `UnicodeEncodeError: 'charmap' codec can't encode character '\\u221a'` when printing the saved answer.
 - Both CUDA builds linked. All 2,993 host prefill code sections matched the Flash-Next baseline. All 49 CUDA code sections matched a fresh build of the original kernel source with the same toolchain. The earlier cached object differed in one GDN kernel even when rebuilt from the original source. HIP tooling was unavailable. Logs are in `build-qwen4/task3-m2-*.report`.
 - Next is the Qwen4 MTP sidecar in the existing drafter and a 512-token decode benchmark.
+
+## 2026-12-04 M3 — MTP drafter (finished by Claude after Codex hit its usage limit)
+
+- `tools/mtp_qwen4_rt.py` packs block 40 into an MTP runtime folder, from shard 1 (in-file, Q4_K experts, 500 MiB of VRAM) or from the Q8_0 sidecar `mtp-Qwen4-35B-A3B-Q8_0.gguf` (884 MiB). `MtpDrafter` reads the native expert layout from `experts.txt`, and the q4_lite CLI allows `--mtp` with `--spec 2..4`. The prompt loop feeds each prompt row to the drafter.
+- On the RTX 4060 Laptop, a 512-token coding answer (85-token prompt, greedy decoding), resident experts, 12 pool workers and the in-file drafter with `--mtp-q4 head`:
+  - With `--spec 3 --prefill 128 --adapt-every 8 --adapt-swaps 128`, 74% of drafts were accepted (2.47 tokens per round) and decode measured **67.6 tok/s**. The same flags without the adapt options measured 67.1 tok/s.
+  - The Q8_0 sidecar drafter accepted more drafts (92% at `--spec 2`, 75% at `--spec 3`) but decoded slower, at 58.7 and 58.2 tok/s.
+  - Width 4 accepted 57% of drafts and measured 54.4 tok/s.
+  - With no drafter, `--spec 2` measured 48.2 tok/s under the same adaptive cache.
+- Each answer was a sensible `is_prime` module. Its text differs between runs, and the cause is not MTP: Claude ran the same `--spec 1` command (no MTP, `--adapt-every 0 --pcie-frac 0`, `STRATA_KQ256=0`) three times, and the first token came out 71093, 71093 and then 2. The q4_lite path is not deterministic at near-tied logits. `STRATA_KQ256=1` (Q4_K downs through `kq256_rows`, opt-in) also changes the output at token 110 compared with `=0`.
+- `--dump-logits` writes nothing on the q4_lite speculative path: the rows are written only in the canonical loop.
+- Next is M4, the server config on port 8092, then decode at short context and at about 100K tokens.

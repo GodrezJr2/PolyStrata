@@ -290,6 +290,9 @@ private:
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    int native_expert_type_ = 8;   // GGML_TYPE_Q8_0
+#endif
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
     float* head_logits_ = nullptr;

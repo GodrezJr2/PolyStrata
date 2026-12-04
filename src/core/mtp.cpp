@@ -31,6 +31,9 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
@@ -278,6 +281,21 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    if (shared != nullptr) {
+        native_expert_type_ = shared->native_expert_type_;
+    } else {
+        std::ifstream info(rt_dir + "/experts.txt");
+        if (info) {
+            std::string format;
+            info >> format;
+            if (format == "Q4_K") native_expert_type_ = 12;   // GGML_TYPE_Q4_K
+            else if (format != "Q8_0") { err = "mtp: expected Q4_K or Q8_0 in experts.txt"; return false; }
+        }
+    }
+    const auto native_layout = strata::kernels::native_expert_layout(native_expert_type_, native_expert_type_, g.n_embd, g.n_ff);
+    const uint64_t expert_bytes = (uint64_t) g.n_expert * native_layout.bytes;
+#endif
     // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -293,6 +311,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        if (tensors_.empty() || std::any_of(tensors_.begin(), tensors_.end(), [&](const Tensor& t) {
+                return t.off > blob.size() || t.bytes > blob.size() - t.off;
+            })) {
+            err = "mtp: dense.txt refers outside dense.bin";
+            return false;
+        }
+#endif
         const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
         if (alloc != cudaSuccess) {
             size_t free_bytes = 0, total_bytes = 0;
@@ -306,9 +332,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts, one blob each
     if (shared == nullptr) {
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        const uint64_t bytes = expert_bytes;
+#else
         const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+#endif
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
@@ -317,7 +347,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the Qwen4 experts do not fit in VRAM"; return false; }
+#else
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#endif
 #if !defined(_WIN32)
         strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
@@ -325,9 +359,17 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         for (uint64_t off = 0; off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
             if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+            const cudaError_t copy = cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+            if (copy != cudaSuccess) { err = std::string("mtp: uploading Qwen4 experts: ") + cudaGetErrorString(copy); return false; }
+#else
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+#endif
             off += n;
         }
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        if (std::fgetc(f) != EOF || std::ferror(f)) { err = "mtp: incorrect Qwen4 experts.bin size"; return false; }
+#endif
         vram_ += bytes;
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
@@ -408,8 +450,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
         grp_counts_ = b.take<int32_t>(4);
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        hit_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) N, (int) T));
+        hit_scratch_ = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
+#else
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+#endif
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -494,11 +541,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         std::fprintf(stderr, "strata mtp: shared draft weights, %.0f MiB of private state and buffers\n",
                      (double) vram_ / 1048576.0);
     } else {
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        const double packed_mib = (double) expert_bytes / 1048576.0;
+        const double dense_mib = (double) (tensors_.back().off + tensors_.back().bytes) / 1048576.0;
+        std::fprintf(stderr, "strata mtp: Qwen4 draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s\n",
+                     (double) vram_ / 1048576.0, packed_mib, dense_mib, files_s);
+#else
         std::fprintf(stderr, "strata mtp: draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      (double) vram_ / 1048576.0, (double) g.n_expert * strata::kernels::cpu::BLOB / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
                      files_s > 0 ? ((double) g.n_expert * strata::kernels::cpu::BLOB + (double) tensors_.back().off) /
                                        1048576.0 / files_s : 0.0);
+#endif
     }
     return true;
 }
@@ -1123,11 +1177,20 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        const auto layout = native_expert_layout(native_expert_type_, native_expert_type_, N, g.n_ff);
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) layout.bytes, grp_ptr_,
+                           grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+        quantize_q8_1_rows(mixed_, T, N, hit_xq_, cs);
+        native_expert_grouped(layout, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, T * K, T * K,
+                              hit_xq_, hit_scratch_, parts_, cs);
+#else
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
+#endif
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }

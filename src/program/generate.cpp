@@ -2985,10 +2985,10 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_resident(o.kv_resident);
 #if defined(STRATA_GEOMETRY_Q4_LITE)
     if (o.native_preset.empty() || o.prefill_chunk < 0 || o.serve || o.batch != 0 ||
-        o.spec < 0 || o.spec > 4 || !o.mtp.empty() || !o.layer_split.empty() || o.gpu_stages ||
+        o.spec < 0 || o.spec > 4 || (o.spec == 1 && !o.mtp.empty()) || !o.layer_split.empty() || o.gpu_stages ||
         o.keep_canonical || o.peer_device >= 0) {
         std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU CLI generation "
-                             "(--spec 0..4; omit --serve, --batch and --mtp)\n");
+                             "(--spec 0..4, with at least 2 rows for --mtp; omit --serve and --batch)\n");
         return 2;
     }
     // The native path needs the verifier even for single-token decode. Wider windows need proposals.
@@ -5238,7 +5238,11 @@ int main(int argc, char** argv) {
     strata::core::MtpDrafter mtp;
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    static constexpr auto draft_geometry = strata::core::kQwen4LiteGeometry;
+#else
     static const strata::core::ModelGeometry draft_geometry{};
+#endif
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -15381,9 +15385,11 @@ int main(int argc, char** argv) {
         const auto prompt_start = Clock::now();
         for (; spec_pos + 1 < n_prompt; ++spec_pos) {
             const int32_t input = (int32_t) o.tokens[(size_t) spec_pos];
+            const int32_t next = (int32_t) o.tokens[(size_t) spec_pos + 1];
             int32_t unused;
             if (!ver.run(1, &input, spec_pos, &drive_pool_multi, &drive, &unused, err) ||
-                drive.d.failed || !ver.commit(1, err)) {
+                drive.d.failed || !ver.commit(1, err) ||
+                (use_mtp && !mtp.prefill(ver.final_R_all(), &next, 1, spec_pos, err))) {
                 std::fprintf(stderr, "strata generate: Qwen4 prompt at position %lld: %s\n",
                              (long long) spec_pos, drive.d.failed ? drive.d.fail : err.c_str());
                 return 1;
