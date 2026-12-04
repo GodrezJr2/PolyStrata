@@ -2985,13 +2985,15 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_resident(o.kv_resident);
 #if defined(STRATA_GEOMETRY_Q4_LITE)
     if (o.native_preset.empty() || o.prefill_chunk != 0 || o.serve || o.batch != 0 ||
-        (o.spec != 0 && o.spec != 2) || !o.mtp.empty() || !o.layer_split.empty() || o.gpu_stages ||
+        o.spec < 0 || o.spec > 4 || !o.mtp.empty() || !o.layer_split.empty() || o.gpu_stages ||
         o.keep_canonical || o.peer_device >= 0) {
         std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU CLI generation "
-                             "(--prefill 0 --spec 2; omit --serve, --batch and --mtp)\n");
+                             "(--prefill 0 --spec 0..4; omit --serve, --batch and --mtp)\n");
         return 2;
     }
-    o.spec = 2;  // The native verifier uses a two-row allocation and consumes one token at a time.
+    // The native path needs the verifier even for single-token decode. Wider windows need proposals.
+    if (o.spec == 1) o.mtp_max_t = 1;
+    o.spec = std::max(o.spec, 2);
     o.suffix_draft = o.lookup_chain = 0;
 #endif
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
@@ -15327,6 +15329,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: cannot read --spec-follow %s\n", o.spec_follow.c_str());
             return 2;
         }
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        const auto bad_id = [&](int64_t id) { return id < 0 || id >= n_vocab; };
+        if (std::any_of(oracle.begin(), oracle.end(), bad_id) || std::any_of(follow.begin(), follow.end(), bad_id)) {
+            std::fprintf(stderr, "strata generate: --spec-oracle or --spec-follow contains a token outside the vocabulary\n");
+            return 2;
+        }
+#endif
         // --spec-follow: the run ends with the continuation
         const int64_t max_new = follow.empty() ? o.max_new : std::min<int64_t>(o.max_new, (int64_t) follow.size());
         int64_t follow_differ = 0, follow_emitted = 0;
@@ -15610,6 +15619,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<float> hash_rows;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        // Test hook: consecutive committed logit rows in position order, starting at the last prompt token.
+        std::ofstream window_logits;
+        std::vector<float> logit_row;
+        if (const char* path = std::getenv("STRATA_DUMP_COMMITTED_LOGITS")) {
+            window_logits.open(path, std::ios::binary);
+            if (!window_logits) {
+                std::fprintf(stderr, "strata generate: cannot write %s\n", path);
+                return 1;
+            }
+            logit_row.resize((size_t) ver.vocab());
+        }
+#endif
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
@@ -15636,6 +15658,13 @@ int main(int argc, char** argv) {
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             int T = S_mtp;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+            if (!use_mtp) {
+                const int64_t done = (int64_t) produced.size();
+                const int64_t available = std::max<int64_t>(0, (int64_t) oracle.size() - done);
+                T = (int) std::min({(int64_t) S_mtp, available + 1, max_new - done});
+            }
+#endif
             if (use_mtp && o.spec_min_p > 0.0) {
                 T = 1;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
@@ -15726,6 +15755,26 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+            if (o.stop_eos) {
+                const auto end = outv.begin() + a + 1;
+                const auto eos = std::find_if(outv.begin(), end, [&](int32_t id) {
+                    return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) id) != o.eos_ids.end();
+                });
+                if (eos != end) a = (int) (eos - outv.begin());
+            }
+            if (window_logits.is_open()) {
+                for (int i = 0; i <= a; ++i) {
+                    if (!ver.copy_logits(i, logit_row.data()) ||
+                        !window_logits.write(reinterpret_cast<const char*>(logit_row.data()),
+                                             logit_row.size() * sizeof(float))) {
+                        std::fprintf(stderr, "strata generate: cannot dump committed logits at position %lld\n",
+                                     (long long) (p + i));
+                        return 1;
+                    }
+                }
+            }
+#endif
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();

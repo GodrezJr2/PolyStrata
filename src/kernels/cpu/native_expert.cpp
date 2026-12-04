@@ -128,7 +128,12 @@ int native_gu_mt_min(int gu_type) {
     // can depend on how many drafts a verify window held.  STRATA_IQ_MT_MIN=1 (opt-in, 0.1.30) uses the multi-token
     // kernels for every group: output independent of the drafting, at a measured -1..-3% decode on IQ3_S (AVX-512).
     static const char* env = std::getenv("STRATA_IQ_MT_MIN");
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+    // Use the same dot product for a token regardless of which proposals share its expert.
+    static const int mt_min = env ? std::atoi(env) : 1;
+#else
     static const int mt_min = env ? std::atoi(env) : 2;
+#endif
     // IQ3_S where the AVX-2 kernel gathers its grid (cpu_gather_fast, unless STRATA_IQ256_GATHER=0) on a CPU without
     // AVX-512: there that kernel beats ggml's dot for ONE token too (14900KF P-core, an expert's gate/up rows: 0.34 ->
     // 0.19 ms; its E-cores, which keep the scalar decode: 0.71 -> 0.68), and in decode most CPU experts serve one token

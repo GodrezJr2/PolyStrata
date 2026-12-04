@@ -2,7 +2,7 @@
 
 Qwen4-35B-A3B uses the same GGUF architecture name as Flash-Next. Build a separate
 `strata` with `-DSTRATA_GEOMETRY=q4_lite`. This build reads both original Unsloth shards.
-The initial CUDA path runs one prompt or generation token at a time on one GPU.
+The CUDA path runs on one GPU. Decode uses a single token per verifier call when no drafts are available.
 
 From the x64 Visual Studio 2022 developer environment, with CUDA 13 and Ninja,
 configure and build for your card. The example uses compute capability 8.9.
@@ -50,6 +50,15 @@ Q4_K expert downs use the existing prompt dequantizer and are enabled for the
 the pack. The engine locates the separate PLE table by tensor name and reads its
 hash parameters from shard 1. Block 40 is the MTP tail. The CLI path uses the 40
 trunk layers. Batched prefill, server mode, and the MTP draft are outside this path.
+
+For verifier parity, start with a greedy single-token run and save its output IDs.
+Run the same prompt with `--spec 2`, `--spec 3`, or `--spec 4` and pass that ID file
+to both `--spec-oracle` and `--spec-follow`. Add `--spec-corrupt N` to reject every
+Nth proposal. Set `STRATA_DUMP_COMMITTED_LOGITS` to write a binary file of FP32 logit
+rows starting at the last prompt position. Fix `--expert-cache` and use
+`--adapt-every 0 --pcie-frac 0` for this comparison so an expert stays on the same
+device. On the tested 32 GB Windows laptop, `STRATA_ARENA_PIN_GIB=8` let CUDA allocate
+the cache while keeping the expert arena resident in RAM.
 
 The geometry and fused row order follow [Strata PR #7774](https://github.com/Niko1221/Strata/pull/7774)
 and [llama.cpp PR #33626](https://github.com/ggml-org/llama.cpp/pull/33626).
