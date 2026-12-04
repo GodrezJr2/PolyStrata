@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B port
 
-Goal: Run the released two-shard Unsloth UD-Q3_K_XL model on the Windows CUDA Qwen engine. Enable its shape explicitly and keep Flash-Next as the default.
+Current goal is at least 70 tok/s on a 512-token Qwen4-35B-A3B UD-Q3_K_XL coding answer on this Windows laptop, then through the OpenAI-compatible server. See `.codex-brief-3.md` for the milestones and `PROGRESS.md` for current results. The notes below record the initial opt-in port and its baseline.
 
 - Read the trunk shape from GGUF. The released header declares 41 blocks, of which 40 run in the trunk and one belongs to MTP. Validate recurrent layers and compression ratios against the trunk.
 - The trunk has 2048 hidden channels, 16 query heads, 2 KV heads, 256 experts with top-8 routing, 512-wide expert and shared FFNs, HC rank 256, and a 4096-wide recurrent value projection. PLE on layer 1 has 128-wide rows in a separate shard.

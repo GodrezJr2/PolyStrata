@@ -49,7 +49,12 @@ Q4_K expert downs use the existing prompt dequantizer and are enabled for the
 `--compat-bf16` builds the BF16 projections that the existing engine reads from
 the pack. The engine locates the separate PLE table by tensor name and reads its
 hash parameters from shard 1. Block 40 is the MTP tail. The CLI path uses the 40
-trunk layers. Batched prefill, server mode, and the MTP draft are outside this path.
+trunk layers. Pass `--prefill 2048` to read prompts in batches before starting the
+verifier. On the RTX 4060 Laptop with 8 GiB VRAM, 32 GB single-channel DDR5, the
+UD-Q3_K_XL pack, resident RAM experts, and 12 pool workers, this processed a
+2,052-token coding prompt at 927 tok/s and a 16,386-token coding prompt at
+956 tok/s, including the time to refill the cache slots borrowed by prefill.
+Server mode and MTP are outside this path.
 
 For verifier parity, start with a greedy single-token run and save its output IDs.
 Run the same prompt with `--spec 2`, `--spec 3`, or `--spec 4` and pass that ID file

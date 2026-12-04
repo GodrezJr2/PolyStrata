@@ -2984,11 +2984,11 @@ int main(int argc, char** argv) {
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
 #if defined(STRATA_GEOMETRY_Q4_LITE)
-    if (o.native_preset.empty() || o.prefill_chunk != 0 || o.serve || o.batch != 0 ||
+    if (o.native_preset.empty() || o.prefill_chunk < 0 || o.serve || o.batch != 0 ||
         o.spec < 0 || o.spec > 4 || !o.mtp.empty() || !o.layer_split.empty() || o.gpu_stages ||
         o.keep_canonical || o.peer_device >= 0) {
         std::fprintf(stderr, "strata generate: q4_lite needs --native and single-GPU CLI generation "
-                             "(--prefill 0 --spec 0..4; omit --serve, --batch and --mtp)\n");
+                             "(--spec 0..4; omit --serve, --batch and --mtp)\n");
         return 2;
     }
     // The native path needs the verifier even for single-token decode. Wider windows need proposals.
@@ -15377,8 +15377,7 @@ int main(int argc, char** argv) {
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
         if (drive.d.pcie_num > 256) drive.d.pcie_num = 256;
 #if defined(STRATA_GEOMETRY_Q4_LITE)
-        // Read the prompt through the same one-token verifier path as decode. Leave its last token to
-        // the generation loop, which samples the first new token from it.
+        // Read any unbatched prompt suffix through the verifier. The generation loop samples from the last token.
         const auto prompt_start = Clock::now();
         for (; spec_pos + 1 < n_prompt; ++spec_pos) {
             const int32_t input = (int32_t) o.tokens[(size_t) spec_pos];
