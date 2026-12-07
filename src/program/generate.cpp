@@ -3692,6 +3692,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+        mem_mark("the native projections");
     }
 
     strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
@@ -15876,6 +15877,10 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (rounds > 0) {   // STRATA_VERIFY_PROFILE=1: the windows' GPU stages, as the serve path prints them
+            const std::string pr = ver.profile_report();
+            if (!pr.empty()) std::printf("%-24s%s\n", "verify GPU stages", pr.c_str());
+        }
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round\n", "pool multi", pool.ms_multi_gu / rounds,
