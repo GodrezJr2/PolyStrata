@@ -171,5 +171,6 @@ Tried, no gain:
   | `--pool-tasks 24` | 28.60 | 28.52 | 34.4 |
 
   Pass 1 ran while the CPU was hot, and pass 2 is the one to compare. P-cores only is ~1.5 ms slower. The others match the default.
+- **`STRATA_POOL_UMWAIT=200000`** (parked pool workers sleep in UMWAIT C0.1 instead of spinning, to keep the CPU cooler). On the server it gave 23.15 / 24.12 ms per round against 23.12 / 22.82 without it, so no gain.
 
 **Where the CPU time goes.** RAM is one 32 GB DDR5-5600 SO-DIMM in channel A, and the second slot is empty. A plain AVX2 read test reads 40–42 GB/s with 4–8 threads, 39.0 with 12 and 32.6 with 24. The pool's expert rows run at 33–36 GB/s when the CPU is cool and at 24–27 GB/s when it is hot. On this laptop, RAM bandwidth and CPU heat set the CPU side, not the pool's settings. A second matching SO-DIMM (dual channel) would roughly double the bandwidth the pool reads from. How much of that reaches decode speed was not measured, because the pool's wait is only part of a round.

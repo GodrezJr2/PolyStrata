@@ -14,7 +14,7 @@ Decided:
 - Leave the S26 fusion switches off on CUDA. They give at most 1.5%, and `STRATA_QFUSE` is not bit-exact.
 - The daily config keeps the serve default tail skip 7 (teacher-forced KL 0.022). Tail skip 6 (KL 0.036, about −11% per round) and `STRATA_ROUTE_PRIOR=0.5` (KL 0.124, 100–106 tok/s) are documented as opt-in in docs/QWEN4_35B.md. Turning either on is Jay's choice.
 
-Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`, pool workers 10/16/22, `--pool-affinity p-cores`, `--pool-tasks 24/96`, a weight threshold for skipping (`STRATA_ROUTE_SKIP_WEIGHT`, not committed), and shrinking the MTP experts to free cache slots (at most ~4%, not built).
+Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`, pool workers 10/16/22, `--pool-affinity p-cores`, `--pool-tasks 24/96`, `STRATA_POOL_UMWAIT`, a weight threshold for skipping (`STRATA_ROUTE_SKIP_WEIGHT`, not committed), and shrinking the MTP experts to free cache slots (at most ~4%, not built).
 
 Next ideas:
 - `--kv k8v4` at long context.
