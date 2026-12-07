@@ -45,7 +45,8 @@ bool in_range(const std::string& name) {
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
-    if constexpr (kCompiledGeometry.n_embd != 2560) return false;
+    // Flash-Next (2560) and Qwen4-35B-A3B (q4_lite, 2048: its GGUF stores these projections as Q8_0 too)
+    if constexpr (kCompiledGeometry.n_embd != 2560 && kCompiledGeometry.n_embd != 2048) return false;
     // STRATA_HC_Q8: 1 = on (the GGUF's own Q8_0 projections, or - a bf16 pack - a Q8_0 copy quantized at load); 0 = off;
     // unset / auto = on for gfx12 (RDNA4: the R9700 decode +2.5 to +4%, KL 0.0003-0.0010 over its noise floor) unless
     // STRATA_GFX12_DEFAULTS=0, off elsewhere
@@ -53,7 +54,14 @@ bool hc_q8_env() {
         const char* v = std::getenv("STRATA_HC_Q8");
         if (v != nullptr && v[0] == '1') return true;
         if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_GEOMETRY_Q4_LITE)
+        // Qwen4-35B-A3B: on by default.  Its GGUF stores these projections as Q8_0, so the read takes the file's own
+        // values (the pack's BF16 is a rounding of them) and the 640 MiB BF16 copy is not loaded: RTX 4060 Laptop,
+        // 512-token coding answer, 8K context, 3 interleaved runs each: 68.5 -> 74.0 tok/s, 1945 -> 2128 expert slots
+        std::fprintf(stderr, "strata: Qwen4: the hyper-connection projections are read as the GGUF's Q8_0 "
+                             "(STRATA_HC_Q8=0 keeps the pack's bf16 read)\n");
+        return true;
+#elif defined(STRATA_USE_HIP)
         const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
         if (d != nullptr && d[0] == '0') return false;
         int dev = 0;
