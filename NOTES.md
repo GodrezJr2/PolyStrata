@@ -4,19 +4,22 @@ Current goal is at least 70 tok/s on a 512-token Qwen4-35B-A3B UD-Q3_K_XL coding
 
 ## Status (2026-12-07, evening)
 
-The 70 tok/s goal is met through the server at 128K context. With `--kv-grow` (now in the daily config, fixed for long prompts in `7e562e70`), short coding answers decode at ~83 tok/s median, and a 116K-token prompt reads at 1,464 tok/s and decodes at 65 tok/s. See PROGRESS.md, 2026-12-07 afternoon.
+The 70 tok/s goal is met through the server at 128K context. The daily config now has `--kv-grow`, `--adapt-async 1` and the coding expert profile (`profile-coding.bin`). Short coding answers decode at ~85–93 tok/s median. A 116K-token prompt reads at 1,466 tok/s and decodes at 68 tok/s. See PROGRESS.md, 2026-12-07 afternoon and evening.
 
-Per-window cost after the pass is about 25 ms through the server. About 18 ms of it is GPU compute. The rest is waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s.
+Per-window cost is about 23 ms through the server. About 18 ms of it is GPU compute. The rest is waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s.
 
 Decided:
-- Run A/Bs through the server (`sab.py` in the session scratchpad), not the CLI. Serve adds route tail skip and PcieAuto, so CLI wins do not carry over.
-- Keep `STRATA_ARENA_PIN_GIB=8`. 16 was neutral.
+- Run A/Bs through the server (`sab.py` in the session scratchpad), not the CLI. Serve adds route tail skip and PcieAuto, so CLI wins do not carry over. Same-config start-ups differ by up to 1.5 ms per round, so take two start-ups per candidate, interleaved.
+- Keep `STRATA_ARENA_PIN_GIB=8` (16 was neutral), `--spec 3` (4 was neutral) and `--adapt-swaps 128` (64, 32, every 4 and min-gain 3 were all inside the noise).
+- Leave the S26 fusion switches off on CUDA. They give at most 1.5%, and `STRATA_QFUSE` is not bit-exact.
 
-Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16.
+Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`.
+
+In progress:
+- `STRATA_ROUTE_TAIL_SKIP=6` (serve default is 7): 21.90 vs 24.51 ms per round (−11%). It changes the answers, so a teacher-forced KL test against skip 0 decides whether it can be offered (opt-in only).
+- `--pool-workers 10/16` and `--spec-min-p 0.25/0.45` server A/B.
 
 Next ideas:
-- `--spec 4` on the server, now that the cache hit rate is higher.
-- A coding expert profile (see below).
 - `--kv k8v4` at long context.
 
 ## Next performance tests (2026-12-06)
@@ -24,10 +27,10 @@ Next ideas:
 Use the RTX 4060 Laptop (8 GB VRAM, 32 GB single-channel DDR5), UD-Q3_K_XL, and the local API on port 8092. Keep the 131,072-token capacity. The December 4 server log for the current settings shows 57.0–67.5 tok/s across six short-prompt requests with 512 output tokens. One fresh 99,957-token prompt took 86.2 s to read and decoded at 52.1 tok/s. See `build-qwen4/serve-qwen4.log`. The experiments below are pending.
 
 - [ ] **Measure the current config first.** Use the same coding prompts, sampling settings and output budget for each candidate. Alternate baseline and candidate, with five runs each. Report median decode tok/s, actual output tokens, time to first token and total request time separately for short input, a fresh ~100K repo prompt and a follow-up that reuses it. Record reused tokens and check the generated patch with its tests.
-- [ ] **Build a coding expert profile.** All 10,240 entries in the installed profile follow the uniform layer-interleaved order. The current server logged roughly 49–55% decode cache hits on the 512-token runs. Collect `--dump-routing` traces from representative coding tasks, check they contain records, then use `tools/make_profile.py` with `--no-base --n-layer 40 --n-expert 256` and a separate output file. Compare on different tasks after startup and again after the adaptive cache has warmed.
+- [x] **Build a coding expert profile.** Done 7 Dec (`77af4f29`): first-request hits 69% → 74–80%. All 10,240 entries in the installed profile follow the uniform layer-interleaved order. The current server logged roughly 49–55% decode cache hits on the 512-token runs. Collect `--dump-routing` traces from representative coding tasks, check they contain records, then use `tools/make_profile.py` with `--no-base --n-layer 40 --n-expert 256` and a separate output file. Compare on different tasks after startup and again after the adaptive cache has warmed.
 - [x] **Try `--kv-grow` with INT8 KV.** Done 7 Dec: a win once the prompt loan was capped (`7e562e70`). Verify in the startup log that growth is active. Compare expert slots and decode speed at short context, then fill ~100K and measure again. This tests whether unused context capacity can hold more experts early in a session.
 - [ ] **Try `--kv k8v4` at long context.** Test it independently of KV growth. The format uses 816 bytes per cell against 1,056 for INT8. Record actual VRAM, expert slots, and speed. Use a task whose patch depends on a definition near the start of the repo prompt to check long-context quality.
-- [ ] **Tune adaptive swaps and drafting separately.** Compare the current swap schedule (`--adapt-every 8 --adapt-swaps 128`) with `--adapt-every 1 --adapt-swaps 40 --adapt-decay 0.96`. Record cache hits and decode speed. Then compare `--mtp-hnorm pooled` and `stream` with the same prefill chunk size, `--spec 3` and `--spec-min-p 0.35`. Earlier runs used different automatic chunk sizes.
+- [ ] **Tune adaptive swaps and drafting separately.** 7 Dec: `--adapt-async 1` won; 64/32 swaps, every 4, min-gain 3 were noise. Compare the current swap schedule (`--adapt-every 8 --adapt-swaps 128`) with `--adapt-every 1 --adapt-swaps 40 --adapt-decay 0.96`. Record cache hits and decode speed. Then compare `--mtp-hnorm pooled` and `stream` with the same prefill chunk size, `--spec 3` and `--spec-min-p 0.35`. Earlier runs used different automatic chunk sizes.
 - [ ] **Check prefix reuse in the actual coding client.** Replay a repo question, a tool result and a follow-up edit. Compare the reused-token count and time to first token with the raw API. In one local API run the second request reused 99,934 tokens and took 78 ms to read the remaining five. If the client loses that prefix, inspect the rendered messages to find the first change.
 
 Keep candidate settings in a separate run config. Record results in `PROGRESS.md`, including patch-test failures. Select the daily config using time to a correct patch and report whether median decode reaches 70 tok/s.

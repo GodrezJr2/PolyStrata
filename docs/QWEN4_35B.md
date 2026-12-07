@@ -77,10 +77,10 @@ This run config was used on the RTX 4060 Laptop (8 GB). Paths are examples; set 
 {
  "exe": "D:/PolyStrata-qwen4/build-qwen4/cuda/strata.exe",
  "args": ["--native", "<shard 1>.gguf", "--pack", "<pack>", "--max-context", "131072",
-          "--expert-profile", "<pack>/profile.bin", "--expert-cache", "auto", "--pool-workers", "12",
+          "--expert-profile", "<pack>/profile-coding.bin", "--expert-cache", "auto", "--pool-workers", "12",
           "--spec", "3", "--prefill", "auto", "--mtp", "<mtp runtime from tools/mtp_qwen4_rt.py>",
           "--mtp-draft-vocab", "data/draft_vocab_en.bin", "--mtp-q4", "head",
-          "--adapt-every", "8", "--adapt-swaps", "128", "--kv", "int8", "--kv-grow",
+          "--adapt-every", "8", "--adapt-swaps", "128", "--adapt-async", "1", "--kv", "int8", "--kv-grow",
           "--mtp-hnorm", "stream", "--spec-min-p", "0.35"],
  "env": {"STRATA_ARENA_PIN_GIB": "8"},
  "tokenizer": "<pack>/tokenizer", "model_name": "qwen4-35b-a3b-ud-q3_k_xl",
@@ -100,6 +100,10 @@ and decoded at 65 tok/s, against 1,435 and 61 tok/s without `--kv-grow`. This ne
 `7e562e70` or later. Before it, `--prefill auto` lent the prompt path so many slots that a long prompt's K/V spilled
 into new VRAM, and WDDM paged it (31 tok/s).
 
+`--adapt-async 1` runs the adaptive tier's copies between verify windows instead of making a window wait for
+them. With the arena it only copies experts in. On the RTX 4060 Laptop it cut a verify round from 24.8 to 23.4 ms
+(two start-ups each). Like `--kv-grow`, it makes the text vary slightly from run to run.
+
 ### A coding expert profile
 
 `--expert-cache auto` fills the expert cache in the order of `--expert-profile`. The adaptive tier then swaps in what
@@ -113,7 +117,7 @@ ranked from coding traces fixes that for a coding workload:
    `python tools/send_profile_prompts.py bench/profile_corpus_coding.json --port 8092 --api-key <key>`
 2. Stop the server, then run
    `python tools/make_profile.py <trace>.bin --no-base --n-layer 40 --n-expert 256 --out <pack>/profile-coding.bin`.
-3. Remove `--dump-routing` and point `--expert-profile` at `profile-coding.bin`.
+3. Remove `--dump-routing` and point `--expert-profile` at `profile-coding.bin` (the config above does).
 
 On the RTX 4060 Laptop (7 Dec 2026, the config above with `--kv-grow`, 5 different 512-token coding prompts per
 start-up, two start-ups each), the first request after start-up hit 80.1% and 73.8% of its experts in VRAM, decoding

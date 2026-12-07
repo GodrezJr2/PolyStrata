@@ -90,3 +90,29 @@ Tried with no gain through the server (do not retry on this machine):
 - `STRATA_L3_PREFETCH=1` (`b7a292dd`, opt-in): parked pool workers read the next layer's predicted CPU experts. The pool got ~0.3 ms faster, but the wait for the PCIe rings grew by as much, because the staging DMA reads the same single DDR5 channel.
 - `STRATA_FS_SLOTS=8`: most look-ahead copies hit "no free slot" or "over budget". One run fell to 21–34 tok/s.
 - `STRATA_ARENA_PIN_GIB=16` instead of 8: 26.82 vs 27.00 ms/round, within noise. Pin 8 stays.
+
+## 2026-12-07 evening — server tuning on top of `--kv-grow` (Claude)
+
+Same rig and method as the afternoon section. Every candidate ran two start-ups of 5 coding prompts × 512 tokens, interleaved with the baseline. Between start-ups of the same config, the median ms per round moves by up to 1.5 ms (22.8–24.2), so smaller differences are noise.
+
+Adopted in the daily config:
+- **`--adapt-async 1`.** With the arena, the adaptive tier's copy-in runs between verify windows on a helper thread instead of a window waiting for the round. 23.87 / 22.83 ms per round against 24.81 / 24.88. It is not bit-exact run to run.
+- **A coding expert profile** (`77af4f29`: bench/profile_corpus_coding.json, tools/send_profile_prompts.py, recipe in docs/QWEN4_35B.md). It helps the first request after start-up most: hits 80.1% / 73.8% instead of 68.8%, 89.2 / 83.5 tok/s instead of 77.4.
+
+With both, a mixed run (3 short, a 116K-token prompt and its follow-up, 5 short) gave 77–89 tok/s short, then 1,466 tok/s prefill and 68.0 tok/s decode on the long prompt (65.1 before), 67.3 on the follow-up, and 88–94 tok/s on the short ones after it. The K/V gave its 764 slots back, and they were refilled from the profile.
+
+Tried, no gain:
+- `--spec 4`: 79.2 vs 80.2 tok/s median. The same drafts are accepted (~262 per 512 tokens), and more are rejected.
+- `STRATA_ADAPT_OVERLAP=1`: 25.12 vs 24.84 ms per round.
+- `--adapt-swaps 64` / `32`, `--adapt-every 4 --adapt-swaps 64`, `--adapt-min-gain 3`: all inside the noise band (22.6–24.4 ms per round). The tier does use its whole budget, about 126 of 128 swaps per round.
+- The S26 kernel switches on CUDA, CLI at 8K, 3 interleaved runs each:
+
+  | switch | ms per round | text against the baseline |
+  |---|---|---|
+  | baseline | 30.72, 30.97 (and 32.28) | — |
+  | `STRATA_LFUSE=1` | 30.65–30.93 | identical |
+  | `STRATA_TSUM=1` | 30.50–30.59 | identical |
+  | `STRATA_QFUSE=1` | 30.43–30.55 | different (not bit-exact on CUDA) |
+  | all three | 30.27–30.37 | different |
+
+  At most 1.5%, so none was turned on. `STRATA_FUSE_WAIT=1` was neutral on the server (25.16 vs 25.34).
