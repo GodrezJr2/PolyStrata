@@ -17,6 +17,7 @@ Decided:
 Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`, pool workers 10/16/22, `--pool-affinity p-cores`, `--pool-tasks 24/96`, `STRATA_POOL_UMWAIT`, a weight threshold for skipping (`STRATA_ROUTE_SKIP_WEIGHT`, not committed), and shrinking the MTP experts to free cache slots (at most ~4%, not built).
 
 Next ideas:
+- Jay's real workload is DeepSeek Harness. It sends a ~17K-token system prompt, and a short (~163-token) side request (probably the title) clobbers the cached prefix at each new session. On 7 Dec 2026 its turns decoded at 61-70 tok/s (6 Dec: 44-55), with 26-30 ms per round, 1.6-1.96 tokens per round, and a 12.8 s first-turn prompt read. Windows commit was 39.5 of 40.7 GiB, so the engine turned off the CPU prefill share and conversation parking would be skipped. A 16 GB page file was added on D: (7 Dec, active after a reboot). Next: test `--conversation-cache-mib 2048 --conversation-cache-min-tokens 4096` (a new session borrows the system prompt) and check that the CPU prefill share arms, then A/B on a Harness-like prompt.
 - `--kv k8v4` at long context.
 - Large pages for the expert arena (needs "Lock pages in memory" and a new logon, `tools/windows/enable_large_pages.ps1` as admin). Not measured on this laptop.
 
