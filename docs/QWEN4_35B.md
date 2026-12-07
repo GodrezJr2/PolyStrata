@@ -124,3 +124,28 @@ start-up, two start-ups each), the first request after start-up hit 80.1% and 73
 at 89.2 and 83.5 tok/s. With `profile.bin` it hit 68.8% and decoded at 77.4 tok/s. The median over all 10 requests
 went from 85.0 to 86.4 tok/s, because the adaptive tier catches up after a request or two. None of the 5 test
 prompts is in the corpus.
+
+### Faster decode for a small change in the answers (opt-in)
+
+Serve skips a missed expert by default when every token of the verify window ranks it last of its 8
+(`STRATA_ROUTE_TAIL_SKIP=7`). Two more settings in the run config's `env` trade answer fidelity for speed:
+
+- `"STRATA_ROUTE_TAIL_SKIP": "6"` also skips the second-to-last rank.
+- `"STRATA_ROUTE_PRIOR": "0.5"` gives the experts already in VRAM a logit bonus of 0.5 when the top 8 are picked.
+  The weights stay the router's.
+
+How far each one moves the answers was measured with teacher-forced KL against tail skip 0. Six prompts (two
+coding, math, chat, Indonesian, a story), 1,540 forced tokens, RTX 4060 Laptop, 7 Dec 2026. CLI tok/s is from
+single runs on the same forced text:
+
+| env | KL | top-1 agreement | CLI tok/s |
+|---|---|---|---|
+| tail skip 0 | — | — | 67.6–68.4 |
+| tail skip 7 (the serve default) | 0.022 | 96.2% | 71.5–72.9 |
+| tail skip 6 | 0.036 | 95.3% | 76.6 |
+| tail skip 7, prior 0.5 | 0.124 | 90.9% | 86.7 |
+
+Through the server, with two start-ups of 5 coding prompts each, prior 0.5 decoded at 99.7 and 106.0 tok/s median.
+Without it the same runs gave 90.4 and 89.4 tok/s. Code and math move least (prior 0.5: KL 0.011–0.019), and the
+story prompt moves most (0.30). For comparison, Q2 experts instead of IQ3 on Qwen3-Next give KL 0.10
+([DETAILS.md](DETAILS.md)). The full sweep is in PROGRESS.md, 2026-12-07 night.
