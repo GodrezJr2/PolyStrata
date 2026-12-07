@@ -64,3 +64,29 @@ The server test used port 8092 with the usual config (`--max-context 131072 --kv
 The answers are coherent and stay on task. Their text differs from the BF16 read, as with any numeric change. The q4_lite path still gives different text from run to run at near ties.
 
 **Power mode matters as much as the engine.** The server session on the morning of 7 Dec probed PCIe at 6.5 GB/s (normal is 12.5). The CPU pool reached 11.7 GB/s of expert bytes (normal is 24.6), and decode at 17–45K context was 28–35 tok/s. That looks like a low-power state (battery or a quiet mode), not an engine problem. The `strata generate: PCIe probe` line at start-up shows it.
+
+## 2026-12-07 afternoon — elastic K/V on the server (Claude)
+
+All numbers come from the server (port 8092, `--max-context 131072 --kv int8`, `--spec 3`, MTP, `STRATA_ARENA_PIN_GIB=8`) on the same RTX 4060 Laptop. They are the engine's own `strata serve` lines, with ms per verify round = decode ms / (generated - accepted). Use the server for A/Bs, not the CLI. Serve turns on route tail skip 7 and PcieAuto, which refines pcie_frac to 0.15–0.20, and the CLI keeps the probe's 0.35 with no tail skip. A CLI-only win (pin 16 + `--pcie-frac 0.20`: 29.3 vs 32.3 ms/round at 8K) did not carry over to the server.
+
+**`--kv-grow` is now in the daily config.** The K/V gets physical VRAM only for the cells the requests reach. The rest goes to the expert cache.
+
+| 512-token coding answers | expert slots | cache hits | ms per round | median tok/s |
+|---|---|---|---|---|
+| without `--kv-grow` (n=30) | 1,058 | 58–68% | 27.29 | ~75 |
+| `--kv-grow` (n=10) | 1,963 | 69–78% | 25.04 | ~83 |
+
+At first `--kv-grow` collapsed at long context. A 116K-token prompt read at 884 tok/s and decoded at 30.7 tok/s. With the bigger cache, `--prefill auto` picked a 7,680-token chunk whose loan took 1,536 of 1,845 slots. The K/V only grows into the slots below the loan, so it took the missing 0.9 GiB as new VRAM, and WDDM paged it (0 MiB free). Commit `7e562e70` makes CUDA0's loan leave room for the whole `--max-context` K/V: 824 slots, against a loan of 995 slots and a 4,608-token chunk. Without `--kv-grow` the loan rule is unchanged.
+
+| 116,214-token prompt | prefill | decode | follow-up decode |
+|---|---|---|---|
+| without `--kv-grow` | 1,435 tok/s | 60.7 tok/s | 65.8 tok/s |
+| `--kv-grow`, before `7e562e70` | 884 tok/s | 30.7 tok/s | — |
+| `--kv-grow`, after | 1,464 tok/s | 65.1 tok/s | 67.1 tok/s |
+
+In a mixed run (3 short, the long prompt and its follow-up, then 5 short), the K/V took 762 cache slots for the long prompt and gave them back. The cache refilled from the profile, and the following short answers ran at 80–86 tok/s.
+
+Tried with no gain through the server (do not retry on this machine):
+- `STRATA_L3_PREFETCH=1` (`b7a292dd`, opt-in): parked pool workers read the next layer's predicted CPU experts. The pool got ~0.3 ms faster, but the wait for the PCIe rings grew by as much, because the staging DMA reads the same single DDR5 channel.
+- `STRATA_FS_SLOTS=8`: most look-ahead copies hit "no free slot" or "over budget". One run fell to 21–34 tok/s.
+- `STRATA_ARENA_PIN_GIB=16` instead of 8: 26.82 vs 27.00 ms/round, within noise. Pin 8 stays.

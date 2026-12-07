@@ -2,17 +2,22 @@
 
 Current goal is at least 70 tok/s on a 512-token Qwen4-35B-A3B UD-Q3_K_XL coding answer on this Windows laptop, then through the OpenAI-compatible server. See `.codex-brief-3.md` for the milestones and `PROGRESS.md` for current results. The notes below record the initial opt-in port and its baseline.
 
-## Status (2026-12-07)
+## Status (2026-12-07, evening)
 
-The 70 tok/s goal is met through the server at 128K context: short coding prompts decode at 70–77 tok/s, and ~100K-token prompts at 65 tok/s. See PROGRESS.md, 2026-12-07. The levers were VRAM (pooled native allocations, HC as Q8_0: 777 → 1,021 expert slots at 128K) and fewer launches (batched router).
+The 70 tok/s goal is met through the server at 128K context. With `--kv-grow` (now in the daily config, fixed for long prompts in `7e562e70`), short coding answers decode at ~83 tok/s median, and a 116K-token prompt reads at 1,464 tok/s and decodes at 65 tok/s. See PROGRESS.md, 2026-12-07 afternoon.
 
-Per-window cost at 8K after the pass (STRATA_VERIFY_PROFILE=1) is about 29 ms. GPU compute takes about 18 ms. About 11 ms goes to waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s. Adaptive swaps take about 2.3 ms per round and the MTP draft about 1.75 ms.
+Per-window cost after the pass is about 25 ms through the server. About 18 ms of it is GPU compute. The rest is waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s.
+
+Decided:
+- Run A/Bs through the server (`sab.py` in the session scratchpad), not the CLI. Serve adds route tail skip and PcieAuto, so CLI wins do not carry over.
+- Keep `STRATA_ARENA_PIN_GIB=8`. 16 was neutral.
+
+Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16.
 
 Next ideas:
-- Warm the next layer's predicted CPU experts into L3 while the GPU runs the dense part. RAM is idle then. `RouterLookahead` already predicts layer l+1 from layer l's MoE input; check its recall with `STRATA_LOOKAHEAD_STATS=1`.
-- Try `STRATA_FS_SLOTS`, the Foresight swap space fed by the look-ahead.
-- Re-test pcie-frac, which the server recalibrates.
-- Try a coding expert profile and `--kv-grow`.
+- `--spec 4` on the server, now that the cache hit rate is higher.
+- A coding expert profile (see below).
+- `--kv k8v4` at long context.
 
 ## Next performance tests (2026-12-06)
 
@@ -20,7 +25,7 @@ Use the RTX 4060 Laptop (8 GB VRAM, 32 GB single-channel DDR5), UD-Q3_K_XL, and 
 
 - [ ] **Measure the current config first.** Use the same coding prompts, sampling settings and output budget for each candidate. Alternate baseline and candidate, with five runs each. Report median decode tok/s, actual output tokens, time to first token and total request time separately for short input, a fresh ~100K repo prompt and a follow-up that reuses it. Record reused tokens and check the generated patch with its tests.
 - [ ] **Build a coding expert profile.** All 10,240 entries in the installed profile follow the uniform layer-interleaved order. The current server logged roughly 49–55% decode cache hits on the 512-token runs. Collect `--dump-routing` traces from representative coding tasks, check they contain records, then use `tools/make_profile.py` with `--no-base --n-layer 40 --n-expert 256` and a separate output file. Compare on different tasks after startup and again after the adaptive cache has warmed.
-- [ ] **Try `--kv-grow` with INT8 KV.** Verify in the startup log that growth is active. Compare expert slots and decode speed at short context, then fill ~100K and measure again. This tests whether unused context capacity can hold more experts early in a session.
+- [x] **Try `--kv-grow` with INT8 KV.** Done 7 Dec: a win once the prompt loan was capped (`7e562e70`). Verify in the startup log that growth is active. Compare expert slots and decode speed at short context, then fill ~100K and measure again. This tests whether unused context capacity can hold more experts early in a session.
 - [ ] **Try `--kv k8v4` at long context.** Test it independently of KV growth. The format uses 816 bytes per cell against 1,056 for INT8. Record actual VRAM, expert slots, and speed. Use a task whose patch depends on a definition near the start of the repo prompt to check long-context quality.
 - [ ] **Tune adaptive swaps and drafting separately.** Compare the current swap schedule (`--adapt-every 8 --adapt-swaps 128`) with `--adapt-every 1 --adapt-swaps 40 --adapt-decay 0.96`. Record cache hits and decode speed. Then compare `--mtp-hnorm pooled` and `stream` with the same prefill chunk size, `--spec 3` and `--spec-min-p 0.35`. Earlier runs used different automatic chunk sizes.
 - [ ] **Check prefix reuse in the actual coding client.** Replay a repo question, a tool result and a follow-up edit. Compare the reused-token count and time to first token with the raw API. In one local API run the second request reused 99,934 tokens and took 78 ms to read the remaining five. If the client loses that prefix, inspect the rendered messages to find the first change.

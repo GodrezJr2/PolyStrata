@@ -78,9 +78,10 @@ This run config was used on the RTX 4060 Laptop (8 GB). Paths are examples; set 
  "exe": "D:/PolyStrata-qwen4/build-qwen4/cuda/strata.exe",
  "args": ["--native", "<shard 1>.gguf", "--pack", "<pack>", "--max-context", "131072",
           "--expert-profile", "<pack>/profile.bin", "--expert-cache", "auto", "--pool-workers", "12",
-          "--spec", "3", "--prefill", "2048", "--mtp", "<mtp runtime from tools/mtp_qwen4_rt.py>",
+          "--spec", "3", "--prefill", "auto", "--mtp", "<mtp runtime from tools/mtp_qwen4_rt.py>",
           "--mtp-draft-vocab", "data/draft_vocab_en.bin", "--mtp-q4", "head",
-          "--adapt-every", "8", "--adapt-swaps", "128", "--kv", "int8"],
+          "--adapt-every", "8", "--adapt-swaps", "128", "--kv", "int8", "--kv-grow",
+          "--mtp-hnorm", "stream", "--spec-min-p", "0.35"],
  "env": {"STRATA_ARENA_PIN_GIB": "8"},
  "tokenizer": "<pack>/tokenizer", "model_name": "qwen4-35b-a3b-ud-q3_k_xl",
  "lib_dirs": ["D:/PolyStrata/.venv/Lib/site-packages/nvidia/cu13/bin/x86_64"], "port": 8092, "api_key": "<key>"
@@ -89,3 +90,12 @@ This run config was used on the RTX 4060 Laptop (8 GB). Paths are examples; set 
 
 At 131,072 tokens of context, FP16 KV leaves no VRAM for the expert cache, and the engine stops with
 `no VRAM is left for the expert cache`. Use `--kv int8`.
+
+`--kv-grow` gives the K/V physical VRAM only for the cells the requests reach, and lends the rest to the expert
+cache. At 128K with `--kv int8` the cache holds 1,963 expert slots for short conversations instead of 1,058.
+When a long prompt arrives, the K/V takes cache slots back, and a later short request returns them. On the RTX 4060
+Laptop (7 Dec 2026, 512-token coding answers through the server), decode went from 27.3 to 25.0 ms per verify round
+(about 75 to 83 tok/s median), with cache hits of 69–78% instead of 58–68%. A 116K-token prompt read at 1,464 tok/s
+and decoded at 65 tok/s, against 1,435 and 61 tok/s without `--kv-grow`. This needs the engine from commit
+`7e562e70` or later. Before it, `--prefill auto` lent the prompt path so many slots that a long prompt's K/V spilled
+into new VRAM, and WDDM paged it (31 tok/s).
