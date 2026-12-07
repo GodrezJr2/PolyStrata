@@ -116,3 +116,5 @@ Tried, no gain:
   | all three | 30.27–30.37 | different |
 
   At most 1.5%, so none was turned on. `STRATA_FUSE_WAIT=1` was neutral on the server (25.16 vs 25.34).
+- `--pool-workers 10` and `16` against 12: 23.27–24.44 and 22.64–23.40 ms per round against 23.00–23.72, the same.
+- `--spec-min-p 0.25` and `0.45` against 0.35: 83.5 / 89.3 and 82.3 / 85.4 tok/s median against 88.4 / 92.5. The minimum draft probability changes how many drafts a round carries, so tok/s is the measure here; both are no faster.
