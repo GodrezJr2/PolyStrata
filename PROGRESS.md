@@ -118,3 +118,58 @@ Tried, no gain:
   At most 1.5%, so none was turned on. `STRATA_FUSE_WAIT=1` was neutral on the server (25.16 vs 25.34).
 - `--pool-workers 10` and `16` against 12: 23.27–24.44 and 22.64–23.40 ms per round against 23.00–23.72, the same.
 - `--spec-min-p 0.25` and `0.45` against 0.35: 83.5 / 89.3 and 82.3 / 85.4 tok/s median against 88.4 / 92.5. The minimum draft probability changes how many drafts a round carries, so tok/s is the measure here; both are no faster.
+
+## 2026-12-07 night — what the routing shortcuts cost in quality (Claude)
+
+Serve skips missed tail experts by default (`STRATA_ROUTE_TAIL_SKIP=7`), and tail skip 6 measured −11% ms per round on the server. Both change the answers, so they were checked with a teacher-forced KL test:
+1. The CLI wrote a reference answer with tail skip 0 (256 tokens, 8K context, coding profile) for 6 prompts: two coding, one math, one chat, one Indonesian and one story.
+2. Each setting was forced along that same text (`--spec-follow`), and `STRATA_DUMP_COMMITTED_LOGITS` saved every committed row (FP32, 248,320 logits).
+3. KL(reference ‖ setting) was averaged over all 1,540 rows. Top-1 is how often the two argmaxes agree.
+
+A second skip-0 run gives KL 0.004 (top-1 99.2%). This floor comes from the story prompt alone (0.025); on the other prompts the second run gives KL 0. The CLI tok/s column is decode speed on the same forced text. It comes from single CLI runs, which vary by ±5% with CPU heat on this laptop.
+
+| setting | KL | top-1 | CLI tok/s |
+|---|---|---|---|
+| tail skip 0 | — | — | 67.6–68.4 |
+| skip 0, second run | 0.004 | 99.2% | — |
+| tail skip 7 (serve default) | 0.022 | 96.2% | 71.5–72.9 |
+| tail skip 6 | 0.036–0.038 | 95.1–95.3% | 76.6–76.8 |
+| skip 7 + `STRATA_ROUTE_PRIOR=0.15` | 0.052 | 94.1% | 76.9 |
+| skip 7 + prior 0.25 | 0.077 | 91.7% | 79.3 |
+| skip 6 + prior 0.2 | 0.079 | 92.2% | 82.1 |
+| skip 7 + prior 0.35 | 0.095 | 92.9% | 83.5 |
+| skip 7 + prior 0.5 | 0.124 | 90.9% | 86.7 |
+| skip 7 + prior 1 | 0.332 | 84.7% | 90.2 |
+
+- Code and math move least. With prior 0.5, code2 has KL 0.019 and math 0.011, but the story prompt has 0.30.
+- Tail skip 7 on Qwen4 moves the answers 4–8× more than the 0.003–0.006 measured on Qwen3-Next (docs/DETAILS.md). Here rank 7 is the last of 8 picks.
+- Prior 0.5 moves the answers about as much as going from IQ3 to Q2 experts on Qwen3-Next (DETAILS.md: KL 0.10, top-1 90.6%).
+- Per unit of KL, tail skip 6 beats the prior: it matches prior 0.15 in speed at a lower KL.
+
+**`STRATA_ROUTE_PRIOR` for Qwen4** (`2a082ba9`). The kernel now also takes the 256 × 8 router. On the server (two start-ups of 5 coding prompts each), decode hits rose from ~77% to 92–94%:
+
+| setting | ms per round | median tok/s |
+|---|---|---|
+| without the prior | 22.78 / 22.46 | 90.4 / 89.4 |
+| prior 0.5 | 19.90 / 20.21 | 99.7 / 106.0 |
+| prior 1 | 19.64 / 19.47 | 106.9 / 108.1 |
+
+It stays opt-in. It is a "fast mode" for coding work where the KL above is acceptable, not part of the daily config.
+
+Tried, no gain:
+- **A weight threshold instead of a rank** (`STRATA_ROUTE_SKIP_WEIGHT=F`, not committed). A missed expert that every token of the window weighs below F was dropped, and its pick went to a resident expert of the same token. Against rank skip at the same KL it was no better: F = 0.05 gave KL 0.012 at 68.4 tok/s, 0.08 gave 0.023 at 72.1 (skip 7: 0.022 at 71.5), 0.10 gave 0.052 at 77.2 (skip 6: 0.038 at 76.8), and 0.12 gave 0.101 at 83.5 (the same as prior 0.35).
+- **More VRAM expert slots.** In the CLI, 1,841 / 2,061 / 2,181 slots gave 5.11 / 4.72 / 4.52 CPU experts per layer, but ms per round (31.1 and 36.8 / 29.3 and 29.3 / 31.4 and 34.8) was swamped by CPU heat (the package touched 100 °C during the runs). Freeing the MTP draft layer's 432 MiB of experts (about 290 slots) would cut CPU experts by about 10%. That is worth at most ~4% per round, and less once draft acceptance drops, so it was not built.
+
+- **The pool's layout and task count** (CLI, two interleaved passes; the text and the 4.58 CPU experts per layer were the same in every run):
+
+  | pool | pass 1 ms per round | pass 2 ms per round | pass 2 pool GB/s |
+  |---|---|---|---|
+  | 12 workers (7 P + 5 E), 3 tasks per thread (default) | 32.19 | 28.81 | 33.3 |
+  | `--pool-affinity p-cores --pool-workers 15` (P-cores and their SMT siblings) | 30.16 | 30.02 | 33.8 |
+  | `--pool-workers 22` | 32.76 | 28.44 | 35.6 |
+  | `--pool-tasks 96` | 32.66 | 28.46 | 35.8 |
+  | `--pool-tasks 24` | 28.60 | 28.52 | 34.4 |
+
+  Pass 1 ran while the CPU was hot, and pass 2 is the one to compare. P-cores only is ~1.5 ms slower. The others match the default.
+
+**Where the CPU time goes.** RAM is one 32 GB DDR5-5600 SO-DIMM in channel A, and the second slot is empty. A plain AVX2 read test reads 40–42 GB/s with 4–8 threads, 39.0 with 12 and 32.6 with 24. The pool's expert rows run at 33–36 GB/s when the CPU is cool and at 24–27 GB/s when it is hot. On this laptop, RAM bandwidth and CPU heat set the CPU side, not the pool's settings. A second matching SO-DIMM (dual channel) would roughly double the bandwidth the pool reads from. How much of that reaches decode speed was not measured, because the pool's wait is only part of a round.

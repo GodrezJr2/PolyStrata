@@ -2,25 +2,23 @@
 
 Current goal is at least 70 tok/s on a 512-token Qwen4-35B-A3B UD-Q3_K_XL coding answer on this Windows laptop, then through the OpenAI-compatible server. See `.codex-brief-3.md` for the milestones and `PROGRESS.md` for current results. The notes below record the initial opt-in port and its baseline.
 
-## Status (2026-12-07, evening)
+## Status (2026-12-07, night)
 
-The 70 tok/s goal is met through the server at 128K context. The daily config now has `--kv-grow`, `--adapt-async 1` and the coding expert profile (`profile-coding.bin`). Short coding answers decode at ~85–93 tok/s median. A 116K-token prompt reads at 1,466 tok/s and decodes at 68 tok/s. See PROGRESS.md, 2026-12-07 afternoon and evening.
+The 70 tok/s goal is met through the server at 128K context. The daily config has `--kv-grow`, `--adapt-async 1` and the coding expert profile (`profile-coding.bin`). Short coding answers decode at ~85–93 tok/s median. A 116K-token prompt reads at 1,466 tok/s and decodes at 68 tok/s. See PROGRESS.md, 2026-12-07 afternoon, evening and night.
 
-Per-window cost is about 23 ms through the server. About 18 ms of it is GPU compute. The rest is waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s.
+A server window takes about 23 ms. About 18 ms of it is GPU compute, and the rest is waiting for the CPU pool and the PCIe experts. RAM is a single 32 GB DDR5-5600 SO-DIMM. It reads 40–42 GB/s in a plain test, and the pool's rows reach 33–36 GB/s when the CPU is cool and 24–27 GB/s when it is hot. The pool's layout and task count made no difference. The second SO-DIMM slot is empty: dual channel is the largest remaining lever, and it is hardware, so it is Jay's call.
 
 Decided:
-- Run A/Bs through the server (`sab.py` in the session scratchpad), not the CLI. Serve adds route tail skip and PcieAuto, so CLI wins do not carry over. Same-config start-ups differ by up to 1.5 ms per round, so take two start-ups per candidate, interleaved.
-- Keep `STRATA_ARENA_PIN_GIB=8` (16 was neutral), `--spec 3` (4 was neutral) and `--adapt-swaps 128` (64, 32, every 4 and min-gain 3 were all inside the noise).
+- Run A/Bs through the server (`sab.py` in the session scratchpad), not the CLI. Serve adds route tail skip and PcieAuto, so CLI wins do not carry over. CLI runs also swing 10–20% with CPU heat (the package touches 100 °C). Same-config server start-ups differ by up to 1.5 ms per round, so take two start-ups per candidate, interleaved.
+- Keep `STRATA_ARENA_PIN_GIB=8` (16 was neutral), `--spec 3` (4 was neutral), `--adapt-swaps 128` (64, 32, every 4 and min-gain 3 were all inside the noise), 12 pool workers and `--spec-min-p 0.35`.
 - Leave the S26 fusion switches off on CUDA. They give at most 1.5%, and `STRATA_QFUSE` is not bit-exact.
+- The daily config keeps the serve default tail skip 7 (teacher-forced KL 0.022). Tail skip 6 (KL 0.036, about −11% per round) and `STRATA_ROUTE_PRIOR=0.5` (KL 0.124, 100–106 tok/s) are documented as opt-in in docs/QWEN4_35B.md. Turning either on is Jay's choice.
 
-Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`.
-
-In progress:
-- `STRATA_ROUTE_TAIL_SKIP=6` (serve default is 7): 21.90 vs 24.51 ms per round (−11%). It changes the answers, so a teacher-forced KL test against skip 0 decides whether it can be offered (opt-in only).
-- `--pool-workers 10/16` and `--spec-min-p 0.25/0.45` server A/B.
+Tried with no gain (do not retry here): L3 prefetch of next-layer CPU experts, `STRATA_FS_SLOTS`, pin 16, `--spec 4`, `STRATA_ADAPT_OVERLAP=1`, swap budget changes, `STRATA_FUSE_WAIT`, pool workers 10/16/22, `--pool-affinity p-cores`, `--pool-tasks 24/96`, a weight threshold for skipping (`STRATA_ROUTE_SKIP_WEIGHT`, not committed), and shrinking the MTP experts to free cache slots (at most ~4%, not built).
 
 Next ideas:
 - `--kv k8v4` at long context.
+- Large pages for the expert arena (needs "Lock pages in memory" and a new logon, `tools/windows/enable_large_pages.ps1` as admin). Not measured on this laptop.
 
 ## Next performance tests (2026-12-06)
 
