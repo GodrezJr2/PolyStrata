@@ -238,6 +238,9 @@ public:
     virtual void warm(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
     /// Whether `warm` does anything (the predictor is not run otherwise).
     virtual bool warms() const { return false; }
+    /// STRATA_L3_PREFETCH: the bytes the CPU pool would read for (layer, expert), as a plain pointer that is safe to
+    /// read from any thread, or nullptr when the source has no such copy.  Default: nullptr.
+    virtual const uint8_t* cpu_bytes(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
 protected:
     /// What model_inputs() returns; set by a source's open().
     void record_inputs(const std::string& pack_experts, const std::string& gguf,
@@ -274,6 +277,9 @@ public:
     /// STRATA_LOOKAHEAD_STATS=1 (measurement only): remember each prediction (top k, k+4 and k+10 per token) and let the
     /// dispatch score it against the experts the next layer really routes outside the GPU cache.
     void enable_stats(int64_t n_layers);
+    /// STRATA_L3_PREFETCH=N: the N non-resident experts of the next layer that most tokens predict are handed to the
+    /// CPU pool, whose parked workers read them into the CPU caches before the layer's own work arrives.
+    void set_l3_prefetch(strata::kernels::cpu::ExpertPool* pool, int n) { l3_pool_ = pool; l3_n_ = n; }
     bool stats_on() const { return stats_on_; }
     void stats_window_start() { gen_.fetch_add(1, std::memory_order_relaxed); }
     void stats_score(int64_t layer, const int32_t* ids, int64_t n, const int32_t* host_res, int pcie_num = 0);
@@ -296,6 +302,8 @@ private:
     const int32_t* host_res_ = nullptr;
     uint64_t sub_gen_ = 0;
     ForesightSwap* fs_ = nullptr;                   ///< (under mu_)
+    strata::kernels::cpu::ExpertPool* l3_pool_ = nullptr;   ///< STRATA_L3_PREFETCH (set before the first submit)
+    int l3_n_ = 0;
     std::vector<float> x_;
     std::atomic<int64_t> predicted_{0}, skipped_{0};
     std::atomic<uint64_t> busy_us_{0};
@@ -1070,6 +1078,7 @@ public:
     /// `blob` without the read counter: a pure pointer into the arena, safe from another thread (the async adaptive
     /// tier's job thread)
     const uint8_t* blob_at(int64_t layer, int64_t expert) const;
+    const uint8_t* cpu_bytes(int64_t layer, int64_t expert) const override { return blob_at(layer, expert); }
     int64_t reads() const { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;

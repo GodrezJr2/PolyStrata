@@ -2453,6 +2453,39 @@ void RouterLookahead::run() {
                 pmask_[(size_t) (layer * 3 * words_ + i)].store(sm[(size_t) i], std::memory_order_relaxed);
             pstamp_[(size_t) layer].store(sgen + 1, std::memory_order_release);
         }
+        if (l3_pool_ != nullptr && l3_n_ > 0 && dj == 0) {
+            // STRATA_L3_PREFETCH: the non-resident experts most tokens put in their top k_, most votes first, to the
+            // CPU pool's parked workers (they read them into the caches once this layer's own work is done)
+            std::vector<std::pair<int, int32_t>> votes;   // (sum of 64 - rank, expert)
+            const int kk = (int) std::min<int64_t>(k_, n_expert_);
+            for (int64_t t = 0; t < nt; ++t) {
+                const float* lt = logits.data() + (size_t) (t * n_expert_);
+                for (int64_t e = 0; e < n_expert_; ++e) order[(size_t) e] = (int32_t) e;
+                std::partial_sort(order.begin(), order.begin() + kk, order.end(),
+                                  [&](int32_t a, int32_t b) { return lt[(size_t) a] > lt[(size_t) b]; });
+                for (int j = 0; j < kk; ++j) {
+                    const int32_t e = order[(size_t) j];
+                    if (host_res != nullptr && host_res[(size_t) (layer * n_expert_ + e)] >= 0) continue;
+                    auto it = std::find_if(votes.begin(), votes.end(), [&](const auto& v) { return v.second == e; });
+                    if (it == votes.end()) votes.emplace_back(64 - j, e);
+                    else it->first += 64 - j;
+                }
+            }
+            std::stable_sort(votes.begin(), votes.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            const uint8_t* ptrs[strata::kernels::cpu::ExpertPool::kPfMax];
+            uint64_t bytes[strata::kernels::cpu::ExpertPool::kPfMax];
+            const uint64_t bb = strata::kernels::cpu::expert_layout().blob_bytes(layer);
+            int m = 0;
+            for (const auto& v : votes) {
+                if (m >= l3_n_ || m >= strata::kernels::cpu::ExpertPool::kPfMax) break;
+                const uint8_t* p = src_->cpu_bytes(layer, v.second);
+                if (p == nullptr) continue;
+                ptrs[m] = p;
+                bytes[m] = bb;
+                ++m;
+            }
+            l3_pool_->prefetch_set(ptrs, bytes, m, (int32_t) layer);
+        }
         src_->warm(layer, want.data(), (int64_t) want.size());
         if (fs != nullptr && dj == 0)   // the next layer only: a deeper guess is too often wrong to spend a copy on
             for (const int64_t e : want) fs->predict(src_, layer, (int32_t) e);
@@ -4081,6 +4114,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
+    // STRATA_L3_PREFETCH: this layer's CPU work is done; the parked workers may read the next layer's predicted experts
+    if (d.pool->prefetch_on()) d.pool->prefetch_arm((int32_t) (d.layers + 1));
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)

@@ -501,6 +501,8 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
     if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
+    if (const char* e = std::getenv("STRATA_L3_PREFETCH"))    // opt-in; see prefetch_set
+        pf_on_ = std::atoi(e) > 0;
     if (n_workers > 0) {
         n_ = n_workers;
     } else if (topo_.is_hybrid && affinity_ != PoolAffinity::All) {
@@ -535,6 +537,56 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+}
+
+// STRATA_L3_PREFETCH.  The writer closes the head (no chunks), waits until no worker is inside the list, rewrites it
+// and opens the head again.  A worker enters (`pf_inflight_`) before it reads the head: both sides are seq_cst, so
+// either the writer sees the worker inside and waits, or the worker sees the closed (or the new) head.
+void ExpertPool::prefetch_set(const uint8_t* const* ptrs, const uint64_t* bytes, int n, int32_t tag) {
+    if (!pf_on_) return;
+    std::lock_guard<std::mutex> lk(pf_mu_);
+    const uint64_t gen = (pf_head_.load(std::memory_order_relaxed) >> 32) + 1;
+    pf_head_.store(gen << 32, std::memory_order_seq_cst);
+    while (pf_inflight_.load(std::memory_order_seq_cst) != 0) _mm_pause();
+    int m = 0;
+    uint32_t chunks = 0;
+    for (int i = 0; i < n && m < kPfMax; ++i) {
+        if (ptrs[i] == nullptr || bytes[i] == 0) continue;
+        const uint32_t c = (uint32_t) ((bytes[i] + kPfChunk - 1) / kPfChunk);
+        if (chunks + c > 0xffffu) break;
+        pf_ptr_[m] = ptrs[i];
+        pf_bytes_[m] = bytes[i];
+        pf_first_[m] = chunks;
+        chunks += c;
+        ++m;
+    }
+    pf_first_[m] = chunks;
+    pf_n_ = m;
+    pf_tag_ = tag;
+    pf_lists_.fetch_add(1, std::memory_order_relaxed);
+    pf_head_.store(((gen + 1) << 32) | ((uint64_t) chunks << 16), std::memory_order_seq_cst);
+}
+
+bool ExpertPool::prefetch_some(uint32_t seen) {
+    uint64_t got = 0;
+    pf_inflight_.fetch_add(1, std::memory_order_seq_cst);
+    for (;;) {
+        if (epoch_.load(std::memory_order_relaxed) != seen) break;
+        uint64_t h = pf_head_.load(std::memory_order_seq_cst);
+        const uint32_t total = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
+        if (i >= total || pf_armed_.load(std::memory_order_relaxed) != pf_tag_ + 1) break;
+        if (!pf_head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
+        int r = 0;
+        while (r + 1 < pf_n_ && pf_first_[r + 1] <= i) ++r;
+        const uint64_t off = (uint64_t) (i - pf_first_[r]) * kPfChunk;
+        const uint64_t len = (std::min)(kPfChunk, pf_bytes_[r] - off);
+        const char* p = (const char*) (pf_ptr_[r] + off);
+        for (uint64_t o = 0; o < len; o += 64) _mm_prefetch(p + o, _MM_HINT_T1);
+        ++got;
+    }
+    pf_inflight_.fetch_sub(1, std::memory_order_seq_cst);
+    if (got != 0) pf_chunks_.fetch_add(got, std::memory_order_relaxed);
+    return got != 0;
 }
 
 void ExpertPool::publish() {
@@ -589,6 +641,9 @@ void ExpertPool::worker(int id) {
             } else
 #endif
             {
+                // STRATA_L3_PREFETCH: a parked worker reads the next layer's predicted experts while the host has nothing
+                // for it (counted as parked throughout: the host's publish never waits for it)
+                if (pf_on_ && pf_armed_.load(std::memory_order_acquire) != 0) (void) prefetch_some(seen);
                 _mm_pause();
                 if ((++spins & 1023u) != 0) continue;
             }
@@ -636,6 +691,7 @@ uint32_t ExpertPool::begin_batch(int n) {
     // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
     // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     done_.store(0, std::memory_order_relaxed);
+    if (pf_on_) pf_armed_.store(0, std::memory_order_relaxed);      // STRATA_L3_PREFETCH: real work first
     const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
     head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
     publish();

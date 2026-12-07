@@ -6461,7 +6461,10 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("STRATA_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // STRATA_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("STRATA_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
+    // STRATA_L3_PREFETCH=N (opt-in): the look-ahead also hands the next layer's N most-predicted CPU experts to the
+    // pool, whose parked workers read them into the CPU caches while the GPU runs the layer's dense part
+    const int l3_pf = srcp != nullptr && pool.prefetch_on() ? [] { const char* v = std::getenv("STRATA_L3_PREFETCH"); return v ? std::atoi(v) : 0; }() : 0;
+    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats || l3_pf > 0) &&
         [] { const char* v = std::getenv("STRATA_LOOKAHEAD"); return v == nullptr || std::atoi(v) != 0; }()) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
@@ -6474,9 +6477,15 @@ int main(int argc, char** argv) {
             ok = cudaMemcpy(routers[(size_t) l].data(), w->data, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
         }
         const char* kv = std::getenv("STRATA_LOOKAHEAD_K");
-        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? std::atoi(kv) : 10, srcp, err, fs_ahead || la_stats)) {
+        if (ok && lookahead.start(std::move(routers), g.n_embd, g.n_expert, kv ? std::atoi(kv) : 10, srcp, err,
+                                  fs_ahead || la_stats || l3_pf > 0)) {
             drive.d.lookahead = &lookahead;
             if (la_stats) lookahead.enable_stats(g.n_layers);
+            if (l3_pf > 0) {
+                lookahead.set_l3_prefetch(&pool, l3_pf);
+                std::fprintf(stderr, "strata generate: STRATA_L3_PREFETCH=%d: the parked CPU workers read the next layer's %d "
+                                     "most-predicted CPU experts into the caches\n", l3_pf, l3_pf);
+            }
             if (const char* dv = std::getenv("STRATA_IO_PREFETCH_DEPTH"); dv != nullptr && std::atoi(dv) > 0)
                 lookahead.set_depth(std::atoi(dv));
             else if (srcp == &src && src.io_prefetch())
@@ -15930,6 +15939,10 @@ int main(int argc, char** argv) {
                             src.file_reads() > files0 ? 100.0 * (double) src.warmed_hits() / (double) (src.file_reads() - files0) : 0.0,
                             rounds > 0 ? drive.d.lookahead->busy_ms() / rounds : 0.0, (long long) drive.d.lookahead->skipped());
         }
+        if (drive.d.lookahead != nullptr && pool.prefetch_on())
+            std::printf("%-24s %llu lists, %.1f MB read ahead per round by the parked workers\n", "l3 prefetch",
+                        (unsigned long long) pool.prefetch_lists(),
+                        rounds > 0 ? (double) pool.prefetch_chunks() * (double) strata::kernels::cpu::ExpertPool::kPfChunk / 1e6 / rounds : 0.0);
         if (rounds > 0 && drive.d.pcie_num > 0)
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),

@@ -188,6 +188,19 @@ public:
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     static constexpr int kMaxSplitMulti = 96;
+    /// STRATA_L3_PREFETCH (opt-in): byte ranges the PARKED workers read into the CPU caches while the GPU works - the
+    /// next layer's predicted CPU experts (RouterLookahead).  `prefetch_set` may be called from any thread and
+    /// replaces the list; the workers start on it once the host calls `prefetch_arm()` after a layer's work, and stop
+    /// within one chunk when the next batch is published.  Loads only: every output is the same with or without it.
+    static constexpr int kPfMax = 32;
+    static constexpr uint64_t kPfChunk = 32768;
+    bool prefetch_on() const { return pf_on_; }
+    /// `tag` names the list (the layer it predicts); `prefetch_arm(tag)` lets the workers read only a list with that tag,
+    /// so a list that arrives late, or one left over from the layer before, is never read in the wrong gap.
+    void prefetch_set(const uint8_t* const* ptrs, const uint64_t* bytes, int n, int32_t tag);
+    void prefetch_arm(int32_t tag) { if (pf_on_) pf_armed_.store(tag + 1, std::memory_order_release); }
+    uint64_t prefetch_chunks() const { return pf_chunks_.load(std::memory_order_relaxed); }
+    uint64_t prefetch_lists() const { return pf_lists_.load(std::memory_order_relaxed); }
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -226,6 +239,7 @@ private:
     int phase_tasks(int64_t rows) const;
     int tasks_ = 0;
     void worker(int id);
+    bool prefetch_some(uint32_t seen);
     void drain(int id, ExpertScratch& scratch, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
@@ -300,6 +314,19 @@ private:
     };
     const NativeFmt* nfmt_ = nullptr;
     std::vector<SplitBufMulti> split_multi_;
+    // STRATA_L3_PREFETCH: the list (written only while `pf_head_` is closed and no worker is inside it), its head
+    // (generation << 32 | chunks << 16 | next chunk), the workers inside it, and the host's go-ahead
+    bool pf_on_ = false;
+    int pf_n_ = 0;
+    int32_t pf_tag_ = -1;
+    const uint8_t* pf_ptr_[kPfMax] = {};
+    uint64_t pf_bytes_[kPfMax] = {};
+    uint32_t pf_first_[kPfMax + 1] = {};
+    std::mutex pf_mu_;
+    alignas(64) std::atomic<uint64_t> pf_head_{0};
+    alignas(64) std::atomic<int32_t> pf_inflight_{0};
+    alignas(64) std::atomic<int32_t> pf_armed_{0};
+    std::atomic<uint64_t> pf_chunks_{0}, pf_lists_{0};
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };
