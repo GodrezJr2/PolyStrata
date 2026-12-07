@@ -1,0 +1,14 @@
+[
+ {"d": "code", "p": "Write a Go HTTP server with a JSON REST API for todo items (create, list, update, delete), an in-memory store guarded by a mutex, and table-driven tests."},
+ {"d": "code", "p": "Implement a Rust command-line tool that counts word frequencies in a text file and prints the top N, using clap and a HashMap, with unit tests."},
+ {"d": "code", "p": "Write a React component in TypeScript for a paginated, sortable data table with a search box, using hooks, and explain the state management."},
+ {"d": "code", "p": "Write SQL for a PostgreSQL schema of an online shop (customers, orders, order_items, products) with indexes, then queries for monthly revenue and top customers."},
+ {"d": "code", "p": "Write a bash script that backs up a directory to a timestamped tar.gz, keeps the last 7 backups, logs to a file, and exits non-zero on failure."},
+ {"d": "code", "p": "Implement a binary search tree in C++ with insert, erase, in-order iteration and a templated key type, plus a main() that tests it."},
+ {"d": "code", "p": "Fix this Python code and explain the bug: def avg(xs): return sum(xs) / len(xs) if xs else 0; print(avg([1, 2, '3'])). Then make it robust and add tests."},
+ {"d": "code", "p": "Write a FastAPI app with a SQLAlchemy model User, endpoints to register and log in with hashed passwords and JWT tokens, and pytest tests using TestClient."},
+ {"d": "code", "p": "Write a Python asyncio web crawler that fetches pages concurrently with aiohttp, respects a max depth and a per-host rate limit, and collects all links."},
+ {"d": "code", "p": "Refactor a long JavaScript function that validates a signup form (email, password strength, matching passwords, age over 13) into small pure functions with Jest tests."},
+ {"d": "code", "p": "Write a Dockerfile and docker-compose.yml for a Node.js API with PostgreSQL and Redis, with health checks, and explain each part."},
+ {"d": "code", "p": "Implement Dijkstra's shortest path in Java with a priority queue on an adjacency list graph, with a small example and complexity analysis."}
+]

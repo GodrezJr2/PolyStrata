@@ -99,3 +99,24 @@ Laptop (7 Dec 2026, 512-token coding answers through the server), decode went fr
 and decoded at 65 tok/s, against 1,435 and 61 tok/s without `--kv-grow`. This needs the engine from commit
 `7e562e70` or later. Before it, `--prefill auto` lent the prompt path so many slots that a long prompt's K/V spilled
 into new VRAM, and WDDM paged it (31 tok/s).
+
+### A coding expert profile
+
+`--expert-cache auto` fills the expert cache in the order of `--expert-profile`. The adaptive tier then swaps in what
+the conversation routes most. The pack's `profile.bin` ranks the pairs in a uniform order, so the first request after
+start-up, and the first one after a long prompt has taken cache slots back, starts with a cold cache. A profile
+ranked from coding traces fixes that for a coding workload:
+
+1. Add `"--dump-routing", "<trace>.bin"` to the run config's `args`, start the server, and send it
+   [bench/profile_corpus_coding.json](../bench/profile_corpus_coding.json) (12 coding prompts in Go, Rust,
+   TypeScript, SQL, bash, C++, Python and Java):
+   `python tools/send_profile_prompts.py bench/profile_corpus_coding.json --port 8092 --api-key <key>`
+2. Stop the server, then run
+   `python tools/make_profile.py <trace>.bin --no-base --n-layer 40 --n-expert 256 --out <pack>/profile-coding.bin`.
+3. Remove `--dump-routing` and point `--expert-profile` at `profile-coding.bin`.
+
+On the RTX 4060 Laptop (7 Dec 2026, the config above with `--kv-grow`, 5 different 512-token coding prompts per
+start-up, two start-ups each), the first request after start-up hit 80.1% and 73.8% of its experts in VRAM, decoding
+at 89.2 and 83.5 tok/s. With `profile.bin` it hit 68.8% and decoded at 77.4 tok/s. The median over all 10 requests
+went from 85.0 to 86.4 tok/s, because the adaptive tier catches up after a request or two. None of the 5 test
+prompts is in the corpus.
