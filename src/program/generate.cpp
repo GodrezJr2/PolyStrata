@@ -8018,9 +8018,25 @@ int main(int argc, char** argv) {
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
             // (no split) this reduces to plan_lend exactly, so the single-GPU loan is unchanged from main.
+            // --kv-grow: the K/V grows into the slots just below CUDA0's loan (kvg_ensure), never into the loan, so
+            // the loan leaves room there for the whole --max-context K/V.  A 7680-token chunk's loan (1536 of 1845
+            // slots) left a 116K-token prompt 0.9 GiB short; kvg_ensure took that as new VRAM, which WDDM paged
+            // (decode 31 tok/s against 65 without --kv-grow; RTX 4060 Laptop 8 GB, Qwen4-35B-A3B, 128K int8 K/V).
+            const int64_t kvg_keep = [&]() -> int64_t {
+                if (!strata::core::qsa_kv_elastic() || xcache.slots() <= 0) return 0;
+                const uint64_t full = strata::core::qsa_kv_elastic_full_bytes();
+                const uint64_t have = strata::core::qsa_kv_elastic_mapped_bytes();
+                if (full <= have) return 0;
+                const double per = (double) xcache.bytes() / (double) xcache.slots();
+                return (int64_t) std::ceil((double) (full - have) / per) + 4;   // + chunks a live slot still shares
+            }();
+            if (kvg_keep > 0)
+                std::fprintf(stderr, "strata serve: --kv-grow: the prompt path's loan leaves %lld of %lld slots for the "
+                                     "K/V to reach --max-context\n", (long long) kvg_keep, (long long) xcache.slots());
+            auto keep_of = [&](const PfPart& p) -> int64_t { return 128 + (p.cache == &xcache ? kvg_keep : 0); };
             auto fits_one = [&](const PfPart& p, int64_t c, bool cap) -> bool {
                 const int64_t k = part_slots(p, c);
-                if (k <= 0 || k + 128 > p.cache->slots()) return false;
+                if (k <= 0 || k + keep_of(p) > p.cache->slots()) return false;
                 return !(cap && k * 100 > kAutoLendPct * p.cache->slots());
             };
             // `only`: CUDA0's cache alone (#448: what one GPU would choose, for the log below); null: every one
@@ -8052,7 +8068,7 @@ int main(int argc, char** argv) {
                     // clamped at 0: a cache under 128 slots has a negative lend budget, and `slots - budget` is
                     // then `slots`, which is off_[slots] - the end of the prefix sum, so that cache lends 0 bytes
                     // rather than reading one entry past its offsets
-                    const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - 128,
+                    const int64_t budget = std::max<int64_t>(0, std::min(p.cache->slots() - keep_of(p),
                                                                         kAutoLendPct * p.cache->slots() / 100));
                     const uint64_t avail = part_bytes(p, (int32_t) (p.cache->slots() - budget));
                     const uint64_t nonring = strata::prefill::Prefill::bytes_needed_no_ring(g, *p.ses, c, srcp != nullptr);
