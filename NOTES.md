@@ -2,6 +2,33 @@
 
 Current goal is at least 70 tok/s on a 512-token Qwen4-35B-A3B UD-Q3_K_XL coding answer on this Windows laptop, then through the OpenAI-compatible server. See `.codex-brief-3.md` for the milestones and `PROGRESS.md` for current results. The notes below record the initial opt-in port and its baseline.
 
+## Status (2026-12-07)
+
+The 70 tok/s goal is met through the server at 128K context: short coding prompts decode at 70–77 tok/s, and ~100K-token prompts at 65 tok/s. See PROGRESS.md, 2026-12-07. The levers were VRAM (pooled native allocations, HC as Q8_0: 777 → 1,021 expert slots at 128K) and fewer launches (batched router).
+
+Per-window cost at 8K after the pass (STRATA_VERIFY_PROFILE=1) is about 29 ms. GPU compute takes about 18 ms. About 11 ms goes to waiting for the CPU pool and PCIe experts, which are bound by single-channel RAM at about 31 GB/s. Adaptive swaps take about 2.3 ms per round and the MTP draft about 1.75 ms.
+
+Next ideas:
+- Warm the next layer's predicted CPU experts into L3 while the GPU runs the dense part. RAM is idle then. `RouterLookahead` already predicts layer l+1 from layer l's MoE input; check its recall with `STRATA_LOOKAHEAD_STATS=1`.
+- Try `STRATA_FS_SLOTS`, the Foresight swap space fed by the look-ahead.
+- Re-test pcie-frac, which the server recalibrates.
+- Try a coding expert profile and `--kv-grow`.
+
+## Next performance tests (2026-12-06)
+
+Use the RTX 4060 Laptop (8 GB VRAM, 32 GB single-channel DDR5), UD-Q3_K_XL, and the local API on port 8092. Keep the 131,072-token capacity. The December 4 server log for the current settings shows 57.0–67.5 tok/s across six short-prompt requests with 512 output tokens. One fresh 99,957-token prompt took 86.2 s to read and decoded at 52.1 tok/s. See `build-qwen4/serve-qwen4.log`. The experiments below are pending.
+
+- [ ] **Measure the current config first.** Use the same coding prompts, sampling settings and output budget for each candidate. Alternate baseline and candidate, with five runs each. Report median decode tok/s, actual output tokens, time to first token and total request time separately for short input, a fresh ~100K repo prompt and a follow-up that reuses it. Record reused tokens and check the generated patch with its tests.
+- [ ] **Build a coding expert profile.** All 10,240 entries in the installed profile follow the uniform layer-interleaved order. The current server logged roughly 49–55% decode cache hits on the 512-token runs. Collect `--dump-routing` traces from representative coding tasks, check they contain records, then use `tools/make_profile.py` with `--no-base --n-layer 40 --n-expert 256` and a separate output file. Compare on different tasks after startup and again after the adaptive cache has warmed.
+- [ ] **Try `--kv-grow` with INT8 KV.** Verify in the startup log that growth is active. Compare expert slots and decode speed at short context, then fill ~100K and measure again. This tests whether unused context capacity can hold more experts early in a session.
+- [ ] **Try `--kv k8v4` at long context.** Test it independently of KV growth. The format uses 816 bytes per cell against 1,056 for INT8. Record actual VRAM, expert slots, and speed. Use a task whose patch depends on a definition near the start of the repo prompt to check long-context quality.
+- [ ] **Tune adaptive swaps and drafting separately.** Compare the current swap schedule (`--adapt-every 8 --adapt-swaps 128`) with `--adapt-every 1 --adapt-swaps 40 --adapt-decay 0.96`. Record cache hits and decode speed. Then compare `--mtp-hnorm pooled` and `stream` with the same prefill chunk size, `--spec 3` and `--spec-min-p 0.35`. Earlier runs used different automatic chunk sizes.
+- [ ] **Check prefix reuse in the actual coding client.** Replay a repo question, a tool result and a follow-up edit. Compare the reused-token count and time to first token with the raw API. In one local API run the second request reused 99,934 tokens and took 78 ms to read the remaining five. If the client loses that prefix, inspect the rendered messages to find the first change.
+
+Keep candidate settings in a separate run config. Record results in `PROGRESS.md`, including patch-test failures. Select the daily config using time to a correct patch and report whether median decode reaches 70 tok/s.
+
+## Initial port
+
 - Read the trunk shape from GGUF. The released header declares 41 blocks, of which 40 run in the trunk and one belongs to MTP. Validate recurrent layers and compression ratios against the trunk.
 - The trunk has 2048 hidden channels, 16 query heads, 2 KV heads, 256 experts with top-8 routing, 512-wide expert and shared FFNs, HC rank 256, and a 4096-wide recurrent value projection. PLE on layer 1 has 128-wide rows in a separate shard.
 - The llama.cpp graph and Strata PR #7774 split `attn_qkv_gate`, `ssm_beta_alpha`, and `hc_*_down_inject` by output row. Reuse the existing engine operations, keep the source quantization, and enable the qwen4 tokenizer rule. The optional MTP tail has its own layout.

@@ -35,3 +35,32 @@
   - On a 97,451-token prompt (PolyStrata source files plus the question), prompt reading took 100.6 s (969 tok/s). Decode measured 57.9 tok/s and drafts were accepted 64% of the time. A repeat request reused 97,446 tokens, read the rest in 78 ms and decoded at 57.4 tok/s.
 - FP16 KV at 131,072 tokens stops with `no VRAM is left for the expert cache` (0 slots).
 - Left: decode is about 55–65 tok/s, still short of the 70 tok/s goal. The first-token nondeterminism from M3 remains.
+
+## 2026-12-07 Performance pass (Claude) — 70 tok/s reached through the server
+
+Three changes, each its own commit (`1d665291`, `618bde4b`, `45513b4f`):
+
+- **One device allocation per shard for the native projections** (`STRATA_DENSE_POOL`, on in q4_lite). `cudaMalloc` backs each buffer with 2 MiB granules, so the 250 matrices (1,424 MiB of payload) had taken 1,700 MiB.
+- **Batched 256 x 8 router in the verify window.** Qwen4 had used the per-token router path, which takes three launches per token per layer. It now takes the batched projection and `native_router_topk<256, 8>`. `STRATA_ROUTE_PER_TOKEN=1` restores the per-token path.
+- **Hyper-connection projections read as the GGUF's Q8_0** (`STRATA_HC_Q8`, on in q4_lite). This was compiled out for `n_embd != 2560`. The Q8_0 copy (340 MiB) replaces the 640 MiB BF16 copy in the pack. The HC stages drop from about 3.6 to 2.1 ms per verify window.
+
+Measured on the RTX 4060 Laptop (8 GB, display on the same GPU, about 870 MiB taken by desktop apps), 32 GB single-channel DDR5, UD-Q3_K_XL, 12 pool workers, in-file MTP drafter.
+
+The CLI test used a 512-token coding answer at 8K context with `--spec 3 --prefill 128 --adapt-every 8 --adapt-swaps 128 --spec-min-p 0.35 --mtp-hnorm stream`. Each configuration ran 3 times, interleaved with the others:
+
+| build | tok/s | ms per round | VRAM expert slots |
+|---|---|---|---|
+| before | 65.8–66.4 | 33.9 | 1,648–1,760 |
+| pooled + batched router | 67.4–71.1 | 32.5 | 1,945 |
+| + HC Q8_0 | 73.7–74.0 | 31.0 | 2,128 |
+
+The server test used port 8092 with the usual config (`--max-context 131072 --kv int8`, `--spec 3`, MTP), through `/v1/chat/completions` at temperature 0 with 512 max tokens. Decode speeds are the engine's own `strata serve` lines:
+
+- **Expert slots:** 777 before, 1,021 now.
+- **Short coding prompts:** 5 different prompts, 2 passes. Decode was 70.3–77.5 tok/s (median 76.0), with a cache hit rate of 58–66%. On 4 Dec it was 53–58 tok/s.
+- **32,879-token prompt (repo source):** prefill ran at 1,403 tok/s. Decode was 76.9 tok/s, and the follow-up decoded at 68.8 tok/s.
+- **104,249-token prompt:** prefill ran at 1,352 tok/s. Decode was 65.6 tok/s, and the follow-up decoded at 65.1 tok/s. On 4 Dec, a similar 97K-token prompt gave 969 tok/s prefill and 57.9 tok/s decode.
+
+The answers are coherent and stay on task. Their text differs from the BF16 read, as with any numeric change. The q4_lite path still gives different text from run to run at near ties.
+
+**Power mode matters as much as the engine.** The server session on the morning of 7 Dec probed PCIe at 6.5 GB/s (normal is 12.5). The CPU pool reached 11.7 GB/s of expert bytes (normal is 24.6), and decode at 17–45K context was 28–35 tok/s. That looks like a low-power state (battery or a quiet mode), not an engine problem. The `strata generate: PCIe probe` line at start-up shows it.
